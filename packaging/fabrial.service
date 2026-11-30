@@ -11,6 +11,10 @@ BindsTo=pipewire.service
 ExecStart=/usr/bin/fabrial run --chain /usr/share/fabrial/chains/awpro-v4.toml --stats 0
 Restart=on-failure
 RestartSec=2
+# Its memory (about 120 MB, mostly DeepFilterNet's model) never goes to
+# swap: the chain would stall while it is read back, and the call would
+# skip. It had been swapped out once, while the laptop was short of memory.
+MemorySwapMax=0
 
 [Install]
 WantedBy=pipewire.service

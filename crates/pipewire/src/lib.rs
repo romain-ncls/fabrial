@@ -16,7 +16,7 @@
 //! Both streams share a node group, so the same clock (the mic's) drives
 //! them, and a link group, so WirePlumber never feeds the virtual mic back
 //! into the input. The chain runs between them on `fabrial_core::live`'s
-//! worker thread.
+//! worker thread, at real-time priority when rtkit grants it (`realtime`).
 //!
 //! This uses pipewire-rs, a wrapper around PipeWire's C library. The plan
 //! is to move to pipewire-native, PipeWire's own Rust client, once it can
@@ -41,6 +41,7 @@ use spa::pod::serialize::PodSerializer;
 use spa::pod::{Object, Pod, Value};
 
 mod mover;
+mod realtime;
 
 /// The name apps show for the virtual mic. Its node, what `pactl` and
 /// `pw-record --target` use, is this name with `_source` added.
@@ -101,7 +102,9 @@ pub fn run(opts: Options) -> Result<()> {
     let rate = opts.chain.rate;
     let chain_name = opts.chain.name.clone();
     let margin = (opts.margin_ms / 1000. * rate as f32).round() as usize;
-    let (live, input, output) = live::start(opts.chain, margin)?;
+    // The chain's thread runs at real-time priority once its chain is
+    // built. `live` is dropped before `context`, which outlives the thread.
+    let (live, input, output) = live::start(opts.chain, margin, realtime::worker(&context))?;
     let group = format!("fabrial-{}", std::process::id());
     let own: mover::OwnIds = Rc::new(Cell::new((u32::MAX, u32::MAX)));
     let mover = match opts.move_apps {

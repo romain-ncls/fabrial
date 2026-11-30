@@ -12,6 +12,7 @@
 # the offline render and report.txt.
 # Usage: scripts/live-check.sh <take-dir> [chain, chains/awpro-v3.toml] [from, 4:00] [seconds, 60]
 # Needs a release build (cargo build --release) and no other live check running.
+# FABRIAL=<binary> checks another build (the installed one: /usr/bin/fabrial).
 set -euo pipefail
 take=${1:?usage: live-check.sh <take-dir> [chain] [from] [seconds]}
 chain=${2:-chains/awpro-v3.toml}
@@ -21,7 +22,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 if [ -f "$chain" ]; then chain=$(realpath "$chain"); else chain="$here/$chain"; fi
 [ -f "$chain" ] || { echo "no chain file: $chain" >&2; exit 1; }
 . "$here/scripts/lib.sh"
-fabrial=$here/target/release/fabrial
+fabrial=${FABRIAL:-$here/target/release/fabrial}
 [ -x "$fabrial" ] || { echo "build first: cargo build --release" >&2; exit 1; }
 if pw-cli ls Node | grep -q 'node.name = "fabrial_check_source"'; then
   echo "another live check is running: stop it first" >&2; exit 1

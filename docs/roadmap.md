@@ -66,6 +66,12 @@
     offline only about 4%. The scheduler probably puts its small, regular
     runs on the slow cores. The longest run seen was 15 ms, of the 21 ms a
     block allows.
+  - **A busy laptop:** at an ordinary priority, the chain waited its turn
+    (just after boot, during builds) and the call skipped. It now runs at
+    real-time priority (rtkit, one step under PipeWire's audio threads),
+    and the service never swaps. With all 14 cores busy for a minute, the
+    old build skipped 21 s of that minute in 50 gaps, with runs of up to
+    1.9 s; the new one skipped nothing and matched the offline render.
   - **A gap at startup:** each start has one short gap, then none.
 - **Next: question each stage before adding new ones.**
   `scripts/stage-report.sh` shows what each stage really does. In awpro-v3,

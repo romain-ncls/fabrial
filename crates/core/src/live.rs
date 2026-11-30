@@ -21,13 +21,20 @@
 //! chain has settled on silence too, so the worker stops running it and
 //! passes the silence on. It runs again on the first sample of sound.
 //!
+//! When the computer is busy, an ordinary thread waits its turn and the
+//! output runs dry. So the caller can raise the worker's priority, once
+//! its chain is built (on Linux: real-time, as the audio system's own
+//! threads run). A real-time thread that runs too long without pausing is
+//! stopped by the system (rtkit allows 200 ms), so the worker hands the
+//! chain a backlog in pieces and pauses briefly at least every 50 ms.
+//!
 //! None of this is tied to an audio system: PipeWire's streams call it on
 //! Linux, and other systems' callbacks can later.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc;
-use std::thread::{self, JoinHandle, Thread};
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -41,6 +48,15 @@ const RING_SECONDS: usize = 2;
 /// After this many seconds of digital silence in a row, the chain stops
 /// running until sound comes back.
 const IDLE_AFTER_SECONDS: usize = 1;
+
+/// The most the chain gets at once, in ms of audio: more than a block, so
+/// blocks aren't split, and short enough to run in a few ms.
+const PIECE_MS: usize = 50;
+
+/// The worker pauses this often at least, for `PAUSE`, even with a
+/// backlog: a real-time thread must not run 200 ms without a pause.
+const PAUSE_EVERY: Duration = Duration::from_millis(50);
+const PAUSE: Duration = Duration::from_micros(100);
 
 /// What the threads count, shared between them. Samples unless noted.
 #[derive(Default)]
@@ -93,7 +109,40 @@ pub struct Live {
     pub chain_latency: usize,
     counters: Arc<Counters>,
     stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<(Thread, Join)>,
+}
+
+/// The worker's code, for `Worker::spawn` to run on a new thread.
+pub type Body = Box<dyn FnOnce() + Send>;
+/// Waits for the worker's thread to end.
+pub type Join = Box<dyn FnOnce() + Send>;
+
+/// How the worker's thread starts, and what raises its priority. The
+/// default starts a plain thread and leaves its priority alone. An audio
+/// system can start the thread itself, so that it may raise it (on Linux,
+/// PipeWire's realtime module only raises threads it started).
+pub struct Worker {
+    /// Runs the body on a new thread.
+    pub spawn: Box<dyn FnOnce(Body) -> Result<Join>>,
+    /// Runs on the worker once its chain is built, before any audio.
+    pub ready: Box<dyn FnOnce() + Send>,
+}
+
+impl Default for Worker {
+    fn default() -> Self {
+        Worker {
+            spawn: Box::new(|body| {
+                let handle = thread::Builder::new()
+                    .name("fabrial-chain".into())
+                    .spawn(body)
+                    .context("starting the chain's thread")?;
+                Ok(Box::new(move || {
+                    let _ = handle.join();
+                }))
+            }),
+            ready: Box::new(|| {}),
+        }
+    }
 }
 
 /// The audio thread's side of the input. Never waits or allocates.
@@ -118,7 +167,7 @@ pub struct Output {
 
 /// Starts the worker thread with `file`'s chain. `margin` is the least
 /// delay the output keeps, in samples.
-pub fn start(file: ChainFile, margin: usize) -> Result<(Live, Input, Output)> {
+pub fn start(file: ChainFile, margin: usize, worker: Worker) -> Result<(Live, Input, Output)> {
     let rate = file.rate;
     let capacity = rate as usize * RING_SECONDS;
     let (in_tx, mut in_rx) = RingBuffer::<f32>::new(capacity);
@@ -129,64 +178,78 @@ pub fn start(file: ChainFile, margin: usize) -> Result<(Live, Input, Output)> {
     // The chain is built on the worker: DeepFilterNet's model can't move
     // between threads.
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-    let worker = {
+    let Worker { spawn, ready } = worker;
+    let join = {
         let counters = counters.clone();
         let stop = stop.clone();
-        thread::Builder::new()
-            .name("fabrial-chain".into())
-            .spawn(move || {
-                let mut chain = match Chain::new(file) {
-                    Ok(c) => {
-                        let _ = ready_tx.send(Ok(c.latency()));
-                        c
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                };
-                let mut buf = vec![0f32; capacity];
-                let idle_after = rate as usize * IDLE_AFTER_SECONDS;
-                // Digital silence in a row, in samples.
-                let mut zeros = 0usize;
-                while !stop.load(Relaxed) {
-                    let n = in_rx.slots();
-                    if n == 0 {
-                        // Input::push wakes it; the timeout is only so it
-                        // notices `stop`.
-                        thread::park_timeout(Duration::from_millis(50));
-                        continue;
-                    }
-                    let buf = &mut buf[..n];
-                    in_rx.pop_entire_slice(buf).expect("slots were counted");
-                    let silent = buf.iter().all(|&s| s == 0.);
-                    if silent && zeros >= idle_after {
-                        // `buf` already holds the silence the chain would send.
-                        counters.idle.fetch_add(n as u64, Relaxed);
-                    } else {
-                        let t = Instant::now();
-                        chain.process(buf);
-                        let ns = t.elapsed().as_nanos() as u64;
-                        counters.busy_ns.fetch_add(ns, Relaxed);
-                        counters.worst_ns.fetch_max(ns, Relaxed);
-                    }
-                    zeros = if silent { zeros.saturating_add(n) } else { 0 };
-                    let (_, left) = out_tx.push_partial_slice(buf);
-                    counters.skipped.fetch_add(left.len() as u64, Relaxed);
-                    // Counted once the output can read them.
-                    counters.processed.fetch_add(n as u64, Relaxed);
+        spawn(Box::new(move || {
+            let mut chain = match Chain::new(file) {
+                Ok(c) => {
+                    let _ = ready_tx.send(Ok((c.latency(), thread::current())));
+                    c
                 }
-            })
-            .context("starting the chain's thread")?
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+            // After the chain is built: loading DeepFilterNet's model
+            // takes longer than a real-time thread may run.
+            ready();
+            let piece = (rate as usize * PIECE_MS / 1000).max(1);
+            let mut buf = vec![0f32; piece];
+            let idle_after = rate as usize * IDLE_AFTER_SECONDS;
+            // Digital silence in a row, in samples.
+            let mut zeros = 0usize;
+            let mut paused = Instant::now();
+            while !stop.load(Relaxed) {
+                if paused.elapsed() >= PAUSE_EVERY {
+                    thread::sleep(PAUSE);
+                    paused = Instant::now();
+                }
+                let n = in_rx.slots().min(piece);
+                if n == 0 {
+                    // Input::push wakes it; the timeout is only so it
+                    // notices `stop`.
+                    thread::park_timeout(Duration::from_millis(50));
+                    continue;
+                }
+                let buf = &mut buf[..n];
+                in_rx.pop_entire_slice(buf).expect("slots were counted");
+                let silent = buf.iter().all(|&s| s == 0.);
+                if silent && zeros >= idle_after {
+                    // `buf` already holds the silence the chain would send.
+                    counters.idle.fetch_add(n as u64, Relaxed);
+                } else {
+                    let t = Instant::now();
+                    chain.process(buf);
+                    let ns = t.elapsed().as_nanos() as u64;
+                    counters.busy_ns.fetch_add(ns, Relaxed);
+                    counters.worst_ns.fetch_max(ns, Relaxed);
+                }
+                zeros = if silent { zeros.saturating_add(n) } else { 0 };
+                let (_, left) = out_tx.push_partial_slice(buf);
+                counters.skipped.fetch_add(left.len() as u64, Relaxed);
+                // Counted once the output can read them.
+                counters.processed.fetch_add(n as u64, Relaxed);
+            }
+        }))?
     };
-    let chain_latency = match ready_rx.recv() {
-        Ok(r) => r?,
-        Err(_) => return Err(anyhow!("the chain's thread stopped while starting")),
+    let (chain_latency, thread) = match ready_rx.recv() {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            join();
+            return Err(e);
+        }
+        Err(_) => {
+            join();
+            return Err(anyhow!("the chain's thread stopped while starting"));
+        }
     };
 
     let input = Input {
         tx: in_tx,
-        worker: worker.thread().clone(),
+        worker: thread.clone(),
         counters: counters.clone(),
     };
     let output = Output {
@@ -203,7 +266,7 @@ pub fn start(file: ChainFile, margin: usize) -> Result<(Live, Input, Output)> {
         chain_latency,
         counters,
         stop,
-        worker: Some(worker),
+        worker: Some((thread, join)),
     };
     Ok((live, input, output))
 }
@@ -230,9 +293,9 @@ impl Live {
 impl Drop for Live {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
-        if let Some(w) = self.worker.take() {
-            w.thread().unpark();
-            let _ = w.join();
+        if let Some((thread, join)) = self.worker.take() {
+            thread.unpark();
+            join();
         }
     }
 }
@@ -336,7 +399,7 @@ mod tests {
         let mut chain = Chain::new(eq_chain()).unwrap();
         chain.process(&mut offline);
 
-        let (live, mut input, mut output) = start(eq_chain(), 480).unwrap();
+        let (live, mut input, mut output) = start(eq_chain(), 480, Worker::default()).unwrap();
         let block = 256;
         let mut y = Vec::new();
         for b in x.chunks(block) {
@@ -378,7 +441,7 @@ mod tests {
         let mut offline = x.clone();
         Chain::new(eq_chain()).unwrap().process(&mut offline);
 
-        let (live, mut input, mut output) = start(eq_chain(), 0).unwrap();
+        let (live, mut input, mut output) = start(eq_chain(), 0, Worker::default()).unwrap();
         let block = 480;
         let mut y = Vec::new();
         for b in x.chunks(block) {
@@ -403,7 +466,7 @@ mod tests {
 
     #[test]
     fn a_late_worker_leaves_a_gap_then_recovers() {
-        let (live, mut input, mut output) = start(eq_chain(), 0).unwrap();
+        let (live, mut input, mut output) = start(eq_chain(), 0, Worker::default()).unwrap();
         let mut sink = |_| {};
         // Two blocks in: enough to start (a block plus the margin, which is
         // at least a block), and to play twice. The third read finds nothing.
@@ -432,7 +495,7 @@ mod tests {
 
     #[test]
     fn a_lasting_backlog_is_dropped() {
-        let (live, mut input, mut output) = start(eq_chain(), 0).unwrap();
+        let (live, mut input, mut output) = start(eq_chain(), 0, Worker::default()).unwrap();
         let settle = |live: &Live| {
             while live.stats().processed < live.stats().captured {
                 thread::yield_now();
@@ -457,7 +520,7 @@ mod tests {
 
     #[test]
     fn what_piles_up_is_dropped() {
-        let (live, mut input, mut output) = start(eq_chain(), 0).unwrap();
+        let (live, mut input, mut output) = start(eq_chain(), 0, Worker::default()).unwrap();
         for _ in 0..100 {
             input.push([0.1f32; 128].into_iter());
         }
