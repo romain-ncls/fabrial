@@ -13,6 +13,8 @@
 # Usage: scripts/live-check.sh <take-dir> [chain, chains/awpro-v3.toml] [from, 4:00] [seconds, 60]
 # Needs a release build (cargo build --release) and no other live check running.
 # FABRIAL=<binary> checks another build (the installed one: /usr/bin/fabrial).
+# RECORD=<folder> has it record the check as a call into that folder
+# (fabrial run --record --record-dir).
 set -euo pipefail
 take=${1:?usage: live-check.sh <take-dir> [chain] [from] [seconds]}
 chain=${2:-chains/awpro-v3.toml}
@@ -50,7 +52,8 @@ systemd-run --user --collect --unit=fabrial-check-play -q -p MemoryMax=1G \
   pw-play -P '{ media.class = "Audio/Source", node.name = "fabrial_check_mic", node.description = "fabrial check mic", node.dont-move = true, priority.session = 0 }' "$out/mic.wav"
 sleep 1
 systemd-run --user --collect --unit=fabrial-check-run -q -p MemoryMax=2G --working-directory="$here" \
-  "$fabrial" run --chain "$chain" --name fabrial_check --mic fabrial_check_mic --stats 10
+  "$fabrial" run --chain "$chain" --name fabrial_check --mic fabrial_check_mic --stats 10 \
+  ${RECORD:+--record --record-dir "$RECORD"}
 sleep 1
 systemd-run --user --collect --unit=fabrial-check-rec -q -p MemoryMax=1G \
   pw-record --target fabrial_check_source -P '{ node.dont-move = true }' --rate 48000 --channels 1 --format f32 "$out/live.wav"

@@ -7,8 +7,10 @@ pub mod chain;
 pub mod dfn3;
 pub mod dynamics;
 pub mod eq;
+pub mod flac;
 pub mod limiter;
 pub mod live;
+pub mod recorder;
 pub mod resample;
 pub mod stage;
 

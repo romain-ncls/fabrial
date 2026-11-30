@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use fabrial_core::ChainFile;
 use fabrial_core::live::{self, Input, Live, Output, Stats};
+use fabrial_core::recorder::RecordOptions;
 use pipewire as pw;
 use pw::loop_::Signal;
 use pw::properties::PropertiesBox;
@@ -61,6 +62,8 @@ pub struct Options {
     pub stats_every: Option<Duration>,
     /// Move apps that record from the mic onto fabrial's mic.
     pub move_apps: bool,
+    /// Record calls (`fabrial_core::recorder`). None: no recording.
+    pub record: Option<RecordOptions>,
 }
 
 /// Runs until Ctrl-C or SIGTERM.
@@ -104,7 +107,8 @@ pub fn run(opts: Options) -> Result<()> {
     let margin = (opts.margin_ms / 1000. * rate as f32).round() as usize;
     // The chain's thread runs at real-time priority once its chain is
     // built. `live` is dropped before `context`, which outlives the thread.
-    let (live, input, output) = live::start(opts.chain, margin, realtime::worker(&context))?;
+    let (live, input, output) =
+        live::start(opts.chain, margin, realtime::worker(&context), opts.record)?;
     let group = format!("fabrial-{}", std::process::id());
     let own: mover::OwnIds = Rc::new(Cell::new((u32::MAX, u32::MAX)));
     let mover = match opts.move_apps {

@@ -85,6 +85,36 @@ audio, the mic going silent. It runs `awpro-v4`. To go back to `awpro-v3`,
 or use another chain, override `ExecStart` with
 `systemctl --user edit fabrial`.
 
+### Recording calls
+
+`fabrial run --record` records each call: what fabrial got from the mic
+and what it sent, so a moment that sounded wrong can be heard again,
+measured, and run through another chain. It is off by default, also in the
+service: it records the people around you, not only you. To turn it on for
+the service:
+
+```sh
+systemctl --user edit fabrial
+# [Service]
+# Environment=FABRIAL_RECORD=1
+```
+
+- **Where:** `~/.local/share/fabrial/recordings` (`$XDG_DATA_HOME`), or
+  `--record-dir` (`FABRIAL_RECORD_DIR`).
+- **When:** while an app reads fabrial's mic. Each call gets a folder named
+  after its start, with `raw.flac` and `processed.flac` (48 kHz, aligned
+  sample for sample), `passages.txt` and `chain.toml`. It works as a take:
+  `fabrial render <folder>` and the analysis scripts take it as it is.
+- **What:** only where fabrial's output is audible (your voice, or what got
+  through), with a second before and after; passages closer than two
+  seconds join. And, at most every five minutes, ten seconds of background
+  noise the chain removed (the mic above -60 dBFS while fabrial sends
+  silence), to try other settings on. `passages.txt` says where each
+  passage sits in the files, its time of day and why it was kept.
+- **How much:** 5 GB of calls by default (`--record-max-gb`, or
+  `FABRIAL_RECORD_MAX_GB`), about 19 hours of kept audio; the oldest calls
+  go first. Only folders it made are ever deleted.
+
 ## Scripts
 
 - `scripts/record-take.sh [label]` records the headset's raw mic and what

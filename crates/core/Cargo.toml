@@ -16,3 +16,10 @@ deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", tag = "v0.5.6
 ndarray = "0.15"
 rubato = "5"
 rtrb = "0.4"
+# The recorder: FLAC written frame by frame, without the thread pool, logging
+# or serde it enables by default; local times for the recordings' names.
+flacenc = { version = "0.5", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[dev-dependencies]
+claxon = "0.4"

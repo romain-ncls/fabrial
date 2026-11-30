@@ -34,12 +34,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc;
-use std::thread::{self, Thread};
+use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::recorder::{self, RecordOptions};
 use crate::{Chain, ChainFile};
 
 /// How much each ring holds, in seconds.
@@ -110,6 +111,7 @@ pub struct Live {
     counters: Arc<Counters>,
     stop: Arc<AtomicBool>,
     worker: Option<(Thread, Join)>,
+    recorder: Option<JoinHandle<()>>,
 }
 
 /// The worker's code, for `Worker::spawn` to run on a new thread.
@@ -166,14 +168,30 @@ pub struct Output {
 }
 
 /// Starts the worker thread with `file`'s chain. `margin` is the least
-/// delay the output keeps, in samples.
-pub fn start(file: ChainFile, margin: usize, worker: Worker) -> Result<(Live, Input, Output)> {
+/// delay the output keeps, in samples. With `record`, calls are recorded
+/// too (`recorder`).
+pub fn start(
+    file: ChainFile,
+    margin: usize,
+    worker: Worker,
+    record: Option<RecordOptions>,
+) -> Result<(Live, Input, Output)> {
     let rate = file.rate;
     let capacity = rate as usize * RING_SECONDS;
     let (in_tx, mut in_rx) = RingBuffer::<f32>::new(capacity);
     let (mut out_tx, out_rx) = RingBuffer::<f32>::new(capacity);
     let counters = Arc::<Counters>::default();
     let stop = Arc::new(AtomicBool::new(false));
+    // The worker hands the recorder (mic, output) pairs; pairs it can't
+    // hand over are counted in `lost`.
+    let lost = Arc::new(AtomicU64::new(0));
+    let (mut pairs_tx, pairs_rx) = match record {
+        Some(_) => {
+            let (tx, rx) = RingBuffer::<[f32; 2]>::new(capacity);
+            (Some(tx), Some(rx))
+        }
+        None => (None, None),
+    };
 
     // The chain is built on the worker: DeepFilterNet's model can't move
     // between threads.
@@ -182,6 +200,7 @@ pub fn start(file: ChainFile, margin: usize, worker: Worker) -> Result<(Live, In
     let join = {
         let counters = counters.clone();
         let stop = stop.clone();
+        let lost = lost.clone();
         spawn(Box::new(move || {
             let mut chain = match Chain::new(file) {
                 Ok(c) => {
@@ -198,6 +217,9 @@ pub fn start(file: ChainFile, margin: usize, worker: Worker) -> Result<(Live, In
             ready();
             let piece = (rate as usize * PIECE_MS / 1000).max(1);
             let mut buf = vec![0f32; piece];
+            // The mic's samples, kept for the recorder before the chain
+            // overwrites them.
+            let mut mic = vec![0f32; if pairs_tx.is_some() { piece } else { 0 }];
             let idle_after = rate as usize * IDLE_AFTER_SECONDS;
             // Digital silence in a row, in samples.
             let mut zeros = 0usize;
@@ -216,6 +238,9 @@ pub fn start(file: ChainFile, margin: usize, worker: Worker) -> Result<(Live, In
                 }
                 let buf = &mut buf[..n];
                 in_rx.pop_entire_slice(buf).expect("slots were counted");
+                if pairs_tx.is_some() {
+                    mic[..n].copy_from_slice(buf);
+                }
                 let silent = buf.iter().all(|&s| s == 0.);
                 if silent && zeros >= idle_after {
                     // `buf` already holds the silence the chain would send.
@@ -232,6 +257,13 @@ pub fn start(file: ChainFile, margin: usize, worker: Worker) -> Result<(Live, In
                 counters.skipped.fetch_add(left.len() as u64, Relaxed);
                 // Counted once the output can read them.
                 counters.processed.fetch_add(n as u64, Relaxed);
+                if let Some(tx) = &mut pairs_tx {
+                    let room = tx.slots().min(n);
+                    if let Ok(chunk) = tx.write_chunk_uninit(room) {
+                        chunk.fill_from_iter(mic.iter().zip(buf.iter()).map(|(&m, &o)| [m, o]));
+                    }
+                    lost.fetch_add((n - room) as u64, Relaxed);
+                }
             }
         }))?
     };
@@ -261,12 +293,31 @@ pub fn start(file: ChainFile, margin: usize, worker: Worker) -> Result<(Live, In
         least: usize::MAX,
         read: 0,
     };
+    let recorder = match (record, pairs_rx) {
+        (Some(opts), Some(rx)) => {
+            let played = {
+                let counters = counters.clone();
+                move || counters.played.load(Relaxed)
+            };
+            match recorder::spawn(opts, rate, chain_latency, rx, played, lost, stop.clone()) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    stop.store(true, Relaxed);
+                    thread.unpark();
+                    join();
+                    return Err(e);
+                }
+            }
+        }
+        _ => None,
+    };
     let live = Live {
         rate,
         chain_latency,
         counters,
         stop,
         worker: Some((thread, join)),
+        recorder,
     };
     Ok((live, input, output))
 }
@@ -296,6 +347,11 @@ impl Drop for Live {
         if let Some((thread, join)) = self.worker.take() {
             thread.unpark();
             join();
+        }
+        // Last, so it gets everything the worker handed over, and closes
+        // the call's files.
+        if let Some(r) = self.recorder.take() {
+            let _ = r.join();
         }
     }
 }
@@ -399,7 +455,8 @@ mod tests {
         let mut chain = Chain::new(eq_chain()).unwrap();
         chain.process(&mut offline);
 
-        let (live, mut input, mut output) = start(eq_chain(), 480, Worker::default()).unwrap();
+        let (live, mut input, mut output) =
+            start(eq_chain(), 480, Worker::default(), None).unwrap();
         let block = 256;
         let mut y = Vec::new();
         for b in x.chunks(block) {
@@ -441,7 +498,7 @@ mod tests {
         let mut offline = x.clone();
         Chain::new(eq_chain()).unwrap().process(&mut offline);
 
-        let (live, mut input, mut output) = start(eq_chain(), 0, Worker::default()).unwrap();
+        let (live, mut input, mut output) = start(eq_chain(), 0, Worker::default(), None).unwrap();
         let block = 480;
         let mut y = Vec::new();
         for b in x.chunks(block) {
@@ -466,7 +523,7 @@ mod tests {
 
     #[test]
     fn a_late_worker_leaves_a_gap_then_recovers() {
-        let (live, mut input, mut output) = start(eq_chain(), 0, Worker::default()).unwrap();
+        let (live, mut input, mut output) = start(eq_chain(), 0, Worker::default(), None).unwrap();
         let mut sink = |_| {};
         // Two blocks in: enough to start (a block plus the margin, which is
         // at least a block), and to play twice. The third read finds nothing.
@@ -495,7 +552,7 @@ mod tests {
 
     #[test]
     fn a_lasting_backlog_is_dropped() {
-        let (live, mut input, mut output) = start(eq_chain(), 0, Worker::default()).unwrap();
+        let (live, mut input, mut output) = start(eq_chain(), 0, Worker::default(), None).unwrap();
         let settle = |live: &Live| {
             while live.stats().processed < live.stats().captured {
                 thread::yield_now();
@@ -520,7 +577,7 @@ mod tests {
 
     #[test]
     fn what_piles_up_is_dropped() {
-        let (live, mut input, mut output) = start(eq_chain(), 0, Worker::default()).unwrap();
+        let (live, mut input, mut output) = start(eq_chain(), 0, Worker::default(), None).unwrap();
         for _ in 0..100 {
             input.push([0.1f32; 128].into_iter());
         }
@@ -532,5 +589,63 @@ mod tests {
         let s = live.stats();
         assert_eq!(s.skipped, 12_800 - 256);
         assert_eq!(s.gaps, 0);
+    }
+
+    #[test]
+    fn records_what_an_app_hears() {
+        let dir = std::env::temp_dir().join(format!("fabrial-live-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let record = RecordOptions {
+            dir: dir.clone(),
+            max_bytes: u64::MAX,
+            chain_text: "the chain".into(),
+        };
+        // Silence (two seconds: the recorder keeps the last one, whatever
+        // happened in the first blocks), a second of sound, silence.
+        let x: Vec<f32> = std::iter::repeat_n(0., 96_000)
+            .chain((0..48_000).map(|i| 0.3 * (i as f32 * 0.031 + 0.5).sin()))
+            .chain(std::iter::repeat_n(0., 96_000))
+            .collect();
+        let (live, mut input, mut output) =
+            start(eq_chain(), 0, Worker::default(), Some(record)).unwrap();
+        for b in x.chunks(480) {
+            input.push(b.iter().copied());
+            while live.stats().processed < live.stats().captured {
+                thread::yield_now();
+            }
+            // An app reads fabrial's mic: a call.
+            output.pull(b.len(), |_| {});
+            // About ten times real time: the recorder empties its ring every
+            // 20 ms, and a mic never sends seconds of audio at once.
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Closing ends the call and its files.
+        drop(live);
+
+        let calls: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        let lines: Vec<String> = std::fs::read_to_string(calls[0].join("passages.txt"))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(String::from)
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].ends_with("audible"), "{lines:?}");
+        let len = |f: &str| {
+            claxon::FlacReader::open(calls[0].join(f))
+                .unwrap()
+                .samples()
+                .count()
+        };
+        // The second of sound, a second before and after (and the window
+        // that ends it), in both files.
+        let n = len("raw.flac");
+        assert_eq!(n, len("processed.flac"));
+        assert!((n as i64 - 3 * 48_000).abs() <= 480 * 2, "{n}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

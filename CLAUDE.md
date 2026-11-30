@@ -26,6 +26,9 @@ recording showed.
 - **Never in this repo.** The repo is public, and takes hold the voices of
   people nearby. Takes live in `~/Documents/mic-takes/<date-time-label>/`.
   `.gitignore` blocks audio files, but don't rely on it.
+- **Calls fabrial recorded itself** (`fabrial run --record`, on for Romain)
+  live in `~/.local/share/fabrial/recordings/<date-time>/`, one folder per
+  call, each a take. The recorder deletes the oldest past 5 GB.
 - **Don't name coworkers or the employer** in docs or commits.
 - **Every result comes from the scripts:** `scripts/analyze-take.sh <take>`.
   Claude can't listen, so findings come from the numbers and the spectrograms

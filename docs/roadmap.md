@@ -39,8 +39,8 @@
 
 - Done: `scripts/record-take.sh` and `scripts/analyze-take.sh`, and the
   first take.
-- Next: more takes. One with the headset's noise reduction on, and one in a
-  loud moment.
+- Next: more takes, now recorded by fabrial in every call. Still wanted: one
+  with the headset's noise reduction on, and a loud moment.
 
 ### 1. Replace EasyEffects on Linux
 
@@ -87,9 +87,12 @@
   even out the voice without clipping, and a tidied EQ; a de-esser
   wasn't needed. Later: DeepFilterNet's attenuation limit (it cuts the
   fading ends of phrases), once a voice cut is heard.
-- **Recorder built in:**
-  - the raw mic and every stage's output, sample-aligned, in one file
-  - a rolling buffer of the last few minutes, with a shortcut to save it
+- **Done: calls record themselves** (`fabrial run --record`): the mic and
+  what fabrial sent, aligned, only where its output is audible plus now and
+  then a sample of background noise it removed, up to a size. Each call
+  is a take for `fabrial render` and the scripts. Every stage's output comes
+  from rendering it (`--taps`), and with every call recorded, a rolling
+  buffer saved by a shortcut is no longer needed.
 - **Offline render:** any chain version on any raw take.
 - **Analysis in the app:** what `analyze-take.sh` does today, plus DNSMOS
   (Microsoft's quality predictor, itself an ONNX model).
