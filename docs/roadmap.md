@@ -84,8 +84,9 @@
   sense.
   The reviewed chain grows in `chains/awpro-v4.toml`: so far, a gentle
   gate that keeps the edges of phrases, and a compressor and limiter that
-  even out the voice without clipping. Next: DeepFilterNet's attenuation
-  limit (it cuts the fading ends of phrases), then the EQ.
+  even out the voice without clipping, and a tidied EQ; a de-esser
+  wasn't needed. Later: DeepFilterNet's attenuation limit (it cuts the
+  fading ends of phrases), once a voice cut is heard.
 - **Recorder built in:**
   - the raw mic and every stage's output, sample-aligned, in one file
   - a rolling buffer of the last few minutes, with a shortcut to save it

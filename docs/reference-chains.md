@@ -282,16 +282,49 @@ The final chain on the three stretches:
 release, 10 ms lookahead, +16 dB, then the limiter at -1 dBFS. The makeup
 is the volume knob: the right level is for a real call to judge.
 
+#### The EQ: tidied, same tone
+
+- **Your voice's low end** (raw, 4:00–6:00 and 44:00–47:00): strongest at
+  100–125 Hz, its base; 6–9 dB weaker at 80 Hz. Between your words,
+  everything under 100 Hz sits at -87 to -100 dB, and in the whole take the
+  loudest moment under 70 Hz is -42.9 dB, 28 dB under the word it belongs
+  to. The headset already keeps rumble and thumps out.
+- **What awpro-v3's EQ does**, measured with tones through it: the 90 Hz
+  shelf against the 50 Hz high-pass gives +1.5 to +2.6 dB at 50–80 Hz,
+  under your voice, where only thumps would be; the 9 kHz shelf adds
+  +0.6 dB at 7.5–8 kHz.
+
+| Hz | 40 | 50 | 63 | 80 | 100 | 125 | 160 | 500 | 3500 | 8000 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| awpro-v3's EQ | -0.9 | +1.5 | +2.6 | +2.3 | +1.4 | +0.5 | 0.0 | -1.2 | +2.9 | +0.7 |
+| 80 Hz high-pass first, no 50 Hz high-pass or 9 kHz shelf | -8.6 | -4.8 | -1.4 | +0.6 | +1.0 | +0.7 | +0.3 | -1.1 | +3.0 | +0.2 |
+| the same without the 90 Hz shelf | -11.6 | -7.8 | -4.2 | -1.4 | -0.1 | +0.3 | +0.3 | -1.0 | +3.0 | +0.2 |
+
+**Kept, in `chains/awpro-v4.toml`:** the second line. Your voice's range
+stays within 0.5 dB, and on the three stretches the loudness, evenness,
+peaks and gate are within 0.3 dB of before, so there was nothing to judge
+by ear. The high-pass now comes first, so a thump can't open the gate.
+The 90 Hz shelf, awpro-v3's warmth, stays: removing it is a matter of
+taste (1–2 dB at 80–100 Hz).
+
+#### A de-esser: not needed
+
+A de-esser tames harsh "s" sounds (4–8 kHz). In your voice they come out of
+awpro-v4 1–2 dB closer to your typical level than in the raw mic, and the
+loudest ones not at all; within each "s", the balance doesn't change
+(-0.2 dB). So none was added; it comes back if you hear harsh "s" sounds.
+
 Known problems (from the [first take](takes/2026-11-17-meeting.md)):
 
 - **No limiter after +15 dB of makeup gain:** the output clips. Fixed in
   awpro-v4 (see [volume](#volume-an-even-voice-without-clipping)).
 - **The 9 kHz high shelf does nothing:** the headset sends 16 kHz audio, so
-  nothing above 8 kHz exists.
+  nothing above 8 kHz exists. Removed in awpro-v4.
 - **The 90 Hz low shelf works against the 50 Hz high-pass:** it boosts what the
-  high-pass should remove.
+  high-pass should remove. Fixed in awpro-v4 (see
+  [the EQ](#the-eq-tidied-same-tone)).
 - **The high-pass comes after the expander:** low rumble reaches the expander's
-  detector.
+  detector. In awpro-v4 it comes first.
 - **DeepFilterNet3 runs at 48 kHz:** PipeWire upsamples the 16 kHz mic, so most
   of the model's work goes to empty frequencies.
 - **The 425 Hz cut is deeper than set:** -2.5 dB, because of LSP's
