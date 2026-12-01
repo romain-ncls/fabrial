@@ -28,6 +28,12 @@
 //! stopped by the system (rtkit allows 200 ms), so the worker hands the
 //! chain a backlog in pieces and pauses briefly at least every 50 ms.
 //!
+//! Priority doesn't help when the core itself slows down (a laptop that
+//! overheats): the chain then takes longer than the audio lasts. So the
+//! worker times each run, and when the chain gets too slow its heavy stage
+//! steps aside for a while (`light`): the noise comes through, but the
+//! voice doesn't cut.
+//!
 //! None of this is tied to an audio system: PipeWire's streams call it on
 //! Linux, and other systems' callbacks can later.
 
@@ -40,6 +46,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::light::{Governor, Switch};
 use crate::recorder::{self, RecordOptions};
 use crate::{Chain, ChainFile};
 
@@ -70,6 +77,8 @@ struct Counters {
     busy_ns: AtomicU64,
     /// Digital silence passed on without running the chain.
     idle: AtomicU64,
+    /// Run in light mode: the heavy stage stepped aside.
+    light: AtomicU64,
     /// The longest single run of the chain since the last `Live::stats`.
     worst_ns: AtomicU64,
     played: AtomicU64,
@@ -94,6 +103,8 @@ pub struct Stats {
     pub worst: Duration,
     /// Digital silence passed on without running the chain.
     pub idle: u64,
+    /// Run in light mode, the heavy stage stepped aside (`light`).
+    pub light: u64,
     pub played: u64,
     pub gaps: u64,
     pub skipped: u64,
@@ -167,15 +178,28 @@ pub struct Output {
     read: usize,
 }
 
-/// Starts the worker thread with `file`'s chain. `margin` is the least
-/// delay the output keeps, in samples. With `record`, calls are recorded
-/// too (`recorder`).
-pub fn start(
-    file: ChainFile,
-    margin: usize,
-    worker: Worker,
-    record: Option<RecordOptions>,
-) -> Result<(Live, Input, Output)> {
+/// How the worker runs its chain.
+#[derive(Default)]
+pub struct Options {
+    /// The least delay the output keeps, in samples.
+    pub margin: usize,
+    /// Record calls too (`recorder`).
+    pub record: Option<RecordOptions>,
+    /// Never go light (`light`), however slow the chain gets. For tests.
+    pub no_light: bool,
+    /// Makes the chain this many times slower (1 or less: as it is), as on
+    /// a laptop that overheats. For tests.
+    pub slower: f32,
+}
+
+/// Starts the worker thread with `file`'s chain.
+pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, Input, Output)> {
+    let Options {
+        margin,
+        record,
+        no_light,
+        slower,
+    } = opts;
     let rate = file.rate;
     let capacity = rate as usize * RING_SECONDS;
     let (in_tx, mut in_rx) = RingBuffer::<f32>::new(capacity);
@@ -215,6 +239,9 @@ pub fn start(
             // After the chain is built: loading DeepFilterNet's model
             // takes longer than a real-time thread may run.
             ready();
+            let mut governor = (!no_light && chain.can_lighten()).then(|| Governor::new(rate));
+            // Gaps the output counted, at the last run.
+            let mut gaps = 0;
             let piece = (rate as usize * PIECE_MS / 1000).max(1);
             let mut buf = vec![0f32; piece];
             // The mic's samples, kept for the recorder before the chain
@@ -248,9 +275,35 @@ pub fn start(
                 } else {
                     let t = Instant::now();
                     chain.process(buf);
-                    let ns = t.elapsed().as_nanos() as u64;
+                    if slower > 1. {
+                        // Busy, as a slower core would be, and pausing as
+                        // the loop does.
+                        let until = t + t.elapsed().mul_f32(slower);
+                        while Instant::now() < until {
+                            if paused.elapsed() >= PAUSE_EVERY {
+                                thread::sleep(PAUSE);
+                                paused = Instant::now();
+                            }
+                            std::hint::spin_loop();
+                        }
+                    }
+                    let took = t.elapsed();
+                    let ns = took.as_nanos() as u64;
                     counters.busy_ns.fetch_add(ns, Relaxed);
                     counters.worst_ns.fetch_max(ns, Relaxed);
+                    if let Some(g) = &mut governor {
+                        if g.light() {
+                            counters.light.fetch_add(n as u64, Relaxed);
+                        }
+                        let now_gaps = counters.gaps.load(Relaxed);
+                        let ran_dry = now_gaps != gaps;
+                        gaps = now_gaps;
+                        match g.after_run(n, took, ran_dry, Instant::now()) {
+                            Some(Switch::Light) => chain.set_light(true),
+                            Some(Switch::Full) => chain.set_light(false),
+                            None => {}
+                        }
+                    }
                 }
                 zeros = if silent { zeros.saturating_add(n) } else { 0 };
                 let (_, left) = out_tx.push_partial_slice(buf);
@@ -332,6 +385,7 @@ impl Live {
             busy: Duration::from_nanos(c.busy_ns.load(Relaxed)),
             worst: Duration::from_nanos(c.worst_ns.swap(0, Relaxed)),
             idle: c.idle.load(Relaxed),
+            light: c.light.load(Relaxed),
             played: c.played.load(Relaxed),
             gaps: c.gaps.load(Relaxed),
             skipped: c.skipped.load(Relaxed),
@@ -444,6 +498,13 @@ mod tests {
         .unwrap()
     }
 
+    fn margin(margin: usize) -> Options {
+        Options {
+            margin,
+            ..Options::default()
+        }
+    }
+
     /// Plays the audio thread: pushes blocks, lets the worker run, pulls.
     /// The output must be the offline result, delayed by a fixed amount.
     #[test]
@@ -456,7 +517,7 @@ mod tests {
         chain.process(&mut offline);
 
         let (live, mut input, mut output) =
-            start(eq_chain(), 480, Worker::default(), None).unwrap();
+            start(eq_chain(), Worker::default(), margin(480)).unwrap();
         let block = 256;
         let mut y = Vec::new();
         for b in x.chunks(block) {
@@ -498,7 +559,8 @@ mod tests {
         let mut offline = x.clone();
         Chain::new(eq_chain()).unwrap().process(&mut offline);
 
-        let (live, mut input, mut output) = start(eq_chain(), 0, Worker::default(), None).unwrap();
+        let (live, mut input, mut output) =
+            start(eq_chain(), Worker::default(), margin(0)).unwrap();
         let block = 480;
         let mut y = Vec::new();
         for b in x.chunks(block) {
@@ -523,7 +585,8 @@ mod tests {
 
     #[test]
     fn a_late_worker_leaves_a_gap_then_recovers() {
-        let (live, mut input, mut output) = start(eq_chain(), 0, Worker::default(), None).unwrap();
+        let (live, mut input, mut output) =
+            start(eq_chain(), Worker::default(), margin(0)).unwrap();
         let mut sink = |_| {};
         // Two blocks in: enough to start (a block plus the margin, which is
         // at least a block), and to play twice. The third read finds nothing.
@@ -552,7 +615,8 @@ mod tests {
 
     #[test]
     fn a_lasting_backlog_is_dropped() {
-        let (live, mut input, mut output) = start(eq_chain(), 0, Worker::default(), None).unwrap();
+        let (live, mut input, mut output) =
+            start(eq_chain(), Worker::default(), margin(0)).unwrap();
         let settle = |live: &Live| {
             while live.stats().processed < live.stats().captured {
                 thread::yield_now();
@@ -577,7 +641,8 @@ mod tests {
 
     #[test]
     fn what_piles_up_is_dropped() {
-        let (live, mut input, mut output) = start(eq_chain(), 0, Worker::default(), None).unwrap();
+        let (live, mut input, mut output) =
+            start(eq_chain(), Worker::default(), margin(0)).unwrap();
         for _ in 0..100 {
             input.push([0.1f32; 128].into_iter());
         }
@@ -606,8 +671,15 @@ mod tests {
             .chain((0..48_000).map(|i| 0.3 * (i as f32 * 0.031 + 0.5).sin()))
             .chain(std::iter::repeat_n(0., 96_000))
             .collect();
-        let (live, mut input, mut output) =
-            start(eq_chain(), 0, Worker::default(), Some(record)).unwrap();
+        let (live, mut input, mut output) = start(
+            eq_chain(),
+            Worker::default(),
+            Options {
+                record: Some(record),
+                ..margin(0)
+            },
+        )
+        .unwrap();
         for b in x.chunks(480) {
             input.push(b.iter().copied());
             while live.stats().processed < live.stats().captured {

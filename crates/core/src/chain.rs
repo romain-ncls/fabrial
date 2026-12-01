@@ -136,6 +136,21 @@ impl Chain {
         self.latencies().iter().sum()
     }
 
+    /// Whether a stage can step aside when the computer is too slow for it
+    /// (`set_light`).
+    pub fn can_lighten(&self) -> bool {
+        self.stages.iter().any(|s| s.heavy())
+    }
+
+    /// Light mode: the heavy stages pass the sound through, with the same
+    /// delay, until `set_light(false)` (`Stage::set_light`). Only live: a
+    /// render never changes mode.
+    pub fn set_light(&mut self, light: bool) {
+        for s in &mut self.stages {
+            s.set_light(light);
+        }
+    }
+
     pub fn process(&mut self, buf: &mut [f32]) {
         for s in &mut self.stages {
             s.process(buf);

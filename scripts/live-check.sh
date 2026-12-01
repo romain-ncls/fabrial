@@ -15,6 +15,9 @@
 # FABRIAL=<binary> checks another build (the installed one: /usr/bin/fabrial).
 # RECORD=<folder> has it record the check as a call into that folder
 # (fabrial run --record --record-dir).
+# SLOWER=<factor> makes the chain that many times slower, as on a laptop
+# that overheats; NO_LIGHT=1 keeps the noise removal on however slow it gets
+# (fabrial run --test-slower, --test-no-light).
 set -euo pipefail
 take=${1:?usage: live-check.sh <take-dir> [chain] [from] [seconds]}
 chain=${2:-chains/awpro-v3.toml}
@@ -32,7 +35,7 @@ fi
 
 from_s=$(gawk -v t="$from" 'BEGIN{n=split(t,p,":"); s=0; for(i=1;i<=n;i++) s=s*60+p[i]; print s}')
 name=$(gawk -F'"' '/^name *=/{print $2; exit}' "$chain")
-out="$take/renders/live-check-$name-${from//:/m}"
+out="$take/renders/live-check-$name-${from//:/m}${SLOWER:+-slower$SLOWER}${NO_LIGHT:+-nolight}"
 mkdir -p "$out"
 units=(fabrial-check-run fabrial-check-rec fabrial-check-play)
 # One by one: systemctl refuses a whole list when one unit has already gone.
@@ -53,7 +56,8 @@ systemd-run --user --collect --unit=fabrial-check-play -q -p MemoryMax=1G \
 sleep 1
 systemd-run --user --collect --unit=fabrial-check-run -q -p MemoryMax=2G --working-directory="$here" \
   "$fabrial" run --chain "$chain" --name fabrial_check --mic fabrial_check_mic --stats 10 \
-  ${RECORD:+--record --record-dir "$RECORD"}
+  ${RECORD:+--record --record-dir "$RECORD"} \
+  ${SLOWER:+--test-slower "$SLOWER"} ${NO_LIGHT:+--test-no-light}
 sleep 1
 systemd-run --user --collect --unit=fabrial-check-rec -q -p MemoryMax=1G \
   pw-record --target fabrial_check_source -P '{ node.dont-move = true }' --rate 48000 --channels 1 --format f32 "$out/live.wav"

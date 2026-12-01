@@ -10,6 +10,17 @@ pub trait Stage {
     fn latency(&self) -> usize {
         0
     }
+
+    /// Whether the stage costs so much that the chain can skip it when the
+    /// computer is too slow to keep up (`set_light`).
+    fn heavy(&self) -> bool {
+        false
+    }
+
+    /// Light mode: a heavy stage stops its work and passes the sound
+    /// through, with the same delay, fading from one to the other; `false`
+    /// brings the work back the same way. Other stages ignore it.
+    fn set_light(&mut self, _light: bool) {}
 }
 
 /// A fixed gain, in dB.

@@ -53,6 +53,14 @@ pub struct Args {
         env = "FABRIAL_RECORD_MAX_GB"
     )]
     record_max_gb: f64,
+    /// For tests: makes the chain this many times slower, as on a laptop
+    /// that overheats.
+    #[arg(long, hide = true, value_name = "FACTOR", default_value_t = 1.)]
+    test_slower: f32,
+    /// For tests: never skip the noise removal, however slow the chain
+    /// gets; the output runs dry instead.
+    #[arg(long, hide = true)]
+    test_no_light: bool,
 }
 
 pub fn run(a: Args) -> Result<()> {
@@ -76,6 +84,8 @@ pub fn run(a: Args) -> Result<()> {
         stats_every: (a.stats > 0).then(|| Duration::from_secs(a.stats)),
         move_apps: !a.no_move,
         record,
+        no_light: a.test_no_light,
+        slower: a.test_slower,
     })
 }
 

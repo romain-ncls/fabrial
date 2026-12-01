@@ -64,6 +64,10 @@ pub struct Options {
     pub move_apps: bool,
     /// Record calls (`fabrial_core::recorder`). None: no recording.
     pub record: Option<RecordOptions>,
+    /// For tests: never skip the noise removal, however slow the chain gets.
+    pub no_light: bool,
+    /// For tests: makes the chain this many times slower.
+    pub slower: f32,
 }
 
 /// Runs until Ctrl-C or SIGTERM.
@@ -107,8 +111,16 @@ pub fn run(opts: Options) -> Result<()> {
     let margin = (opts.margin_ms / 1000. * rate as f32).round() as usize;
     // The chain's thread runs at real-time priority once its chain is
     // built. `live` is dropped before `context`, which outlives the thread.
-    let (live, input, output) =
-        live::start(opts.chain, margin, realtime::worker(&context), opts.record)?;
+    let (live, input, output) = live::start(
+        opts.chain,
+        realtime::worker(&context),
+        live::Options {
+            margin,
+            record: opts.record,
+            no_light: opts.no_light,
+            slower: opts.slower,
+        },
+    )?;
     let group = format!("fabrial-{}", std::process::id());
     let own: mover::OwnIds = Rc::new(Cell::new((u32::MAX, u32::MAX)));
     let mover = match opts.move_apps {
@@ -464,6 +476,13 @@ impl Report {
         }
         if s.skipped > prev.skipped {
             line += &format!("  skipped {:.0} ms", ms(s.skipped - prev.skipped, rate));
+            problem = true;
+        }
+        if s.light > prev.light {
+            line += &format!(
+                "  noise removal skipped {:.1} s (the chain was too slow for it)",
+                ms(s.light - prev.light, rate) / 1000.
+            );
             problem = true;
         }
         if full || problem {

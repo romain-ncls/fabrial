@@ -53,6 +53,11 @@ prints the CPU the chain takes, the buffer it adds, and any gaps.
   run (a test) can go next to the one in use. It must read another mic.
 - **A muted mic** sends digital silence. After a second of it, the chain
   stops running until sound comes back, so a muted mic costs almost no CPU.
+- **A laptop too slow for the chain** (hot, or busy): when the chain
+  leaves two gaps within 2 s, the noise removal steps aside for 10 s, and
+  longer if it's still too slow when it comes back. The room comes
+  through, but your voice doesn't cut. The log says how long it was
+  skipped.
 
 Apps keep picking the headset. Whenever an app records from the mic fabrial
 reads, fabrial moves it onto its own mic, and puts it back on exit. It
@@ -135,7 +140,9 @@ systemctl --user edit fabrial
 - `scripts/live-check.sh <take-dir> [chain] [from] [seconds]` plays a stretch
   of a take as a fake mic, runs `fabrial run` on it, and compares what the
   "fabrial" mic sent with the offline render. It doesn't touch the real mic,
-  and runs next to a fabrial in use.
+  and runs next to a fabrial in use. `SLOWER=4` makes the chain 4 times
+  slower, as on a laptop that overheats; `NO_LIGHT=1` keeps the noise
+  removal on however slow it gets.
 
 Recordings never go into this repo: they hold the voices of people nearby.
 

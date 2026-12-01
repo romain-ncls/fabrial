@@ -62,16 +62,35 @@
   - **Delay:** the chain's thread adds one block (21 ms with PipeWire's
     usual 1024-sample block) on top of the chain's own 20 ms. So fabrial's
     mic lags EasyEffects' by about 21 ms.
-  - **CPU:** live, the chain takes 14–19% of a core while you speak, but
-    offline only about 4%. The scheduler probably puts its small, regular
-    runs on the slow cores. The longest run seen was 15 ms, of the 21 ms a
-    block allows.
+  - **CPU:** it depends on what the mic hears. DeepFilterNet, nearly all of
+    the chain's cost, runs only part of its model on a quiet room (about 1%
+    of a core live), and all of it when there are voices to remove: up to
+    39% of a core over 10 s on the busiest stretch of a take. The longest
+    run seen at full speed was 23 ms, of the 21 ms a block allows.
   - **A busy laptop:** at an ordinary priority, the chain waited its turn
     (just after boot, during builds) and the call skipped. It now runs at
     real-time priority (rtkit, one step under PipeWire's audio threads),
     and the service never swaps. With all 14 cores busy for a minute, the
     old build skipped 21 s of that minute in 50 gaps, with runs of up to
     1.9 s; the new one skipped nothing and matched the offline render.
+  - **A slow laptop: the noise removal steps aside.** On 2026-11-30 a
+    coworker talked loudly behind the user during a call. Between words
+    the call was clean, but the voice cut a lot. For four minutes the
+    chain took 60–99% of a core, with runs of up to 105 ms: 35 to 143 gaps
+    every 10 s, and up to 2 s of sound thrown away. The voice behind made
+    DeepFilterNet run in full, on a laptop that was slowed down: Docker
+    containers had just started, and its fast cores slow down for heat
+    often (18,000 times in the first hour of the next morning).
+    Real-time priority doesn't help when the core itself is slow. Now,
+    when the chain leaves two gaps within 2 s, DeepFilterNet steps aside:
+    the chain sends the room, softened by the rest of the chain, but the
+    voice whole. It tries again after 10 s, then waits longer each time it
+    is still too slow, up to a minute.
+    `scripts/live-check.sh` replays this with `SLOWER=4` (the chain made 4
+    times slower): 188 gaps in a minute without the fallback, 4 with it.
+    Made twice as slow, the chain sometimes keeps up (it took up to 74% of
+    a core without a gap) and sometimes doesn't. Each failed retry costs
+    about two short gaps.
   - **A gap at startup:** each start has one short gap, then none.
 - **Next: question each stage before adding new ones.**
   `scripts/stage-report.sh` shows what each stage really does. In awpro-v3,

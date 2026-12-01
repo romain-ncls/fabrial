@@ -8,6 +8,7 @@ pub mod dfn3;
 pub mod dynamics;
 pub mod eq;
 pub mod flac;
+mod light;
 pub mod limiter;
 pub mod live;
 pub mod recorder;
