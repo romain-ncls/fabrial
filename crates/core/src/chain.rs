@@ -157,6 +157,24 @@ impl Chain {
         }
     }
 
+    /// Like `process`, and adds the energy (sum of squares) of each stage's
+    /// output to `energy`, one value per stage.
+    pub fn process_metered(&mut self, buf: &mut [f32], energy: &mut [f32]) {
+        for (s, e) in self.stages.iter_mut().zip(energy) {
+            s.process(buf);
+            *e += buf.iter().map(|x| x * x).sum::<f32>();
+        }
+    }
+
+    /// The number of stages.
+    pub fn len(&self) -> usize {
+        self.stages.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stages.is_empty()
+    }
+
     /// Like `process`, and appends each stage's output to its tap.
     pub fn process_tapped(&mut self, buf: &mut [f32], taps: &mut [Vec<f32>]) {
         for (s, tap) in self.stages.iter_mut().zip(taps) {

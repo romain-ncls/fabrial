@@ -46,6 +46,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::levels::{Levels, Reading};
 use crate::light::{Governor, Switch};
 use crate::recorder::{self, RecordOptions};
 use crate::{Chain, ChainFile};
@@ -120,6 +121,7 @@ pub struct Live {
     /// The chain's own delay, in samples.
     pub chain_latency: usize,
     counters: Arc<Counters>,
+    levels: Arc<Levels>,
     stop: Arc<AtomicBool>,
     worker: Option<(Thread, Join)>,
     recorder: Option<JoinHandle<()>>,
@@ -201,6 +203,7 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
         slower,
     } = opts;
     let rate = file.rate;
+    let levels = Arc::new(Levels::new(file.stages.len()));
     let capacity = rate as usize * RING_SECONDS;
     let (in_tx, mut in_rx) = RingBuffer::<f32>::new(capacity);
     let (mut out_tx, out_rx) = RingBuffer::<f32>::new(capacity);
@@ -223,6 +226,7 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
     let Worker { spawn, ready } = worker;
     let join = {
         let counters = counters.clone();
+        let levels = levels.clone();
         let stop = stop.clone();
         let lost = lost.clone();
         spawn(Box::new(move || {
@@ -247,6 +251,8 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
             // The mic's samples, kept for the recorder before the chain
             // overwrites them.
             let mut mic = vec![0f32; if pairs_tx.is_some() { piece } else { 0 }];
+            // Each stage's output energy, for the meters (`levels`).
+            let mut energy = vec![0f32; chain.len()];
             let idle_after = rate as usize * IDLE_AFTER_SECONDS;
             // Digital silence in a row, in samples.
             let mut zeros = 0usize;
@@ -272,9 +278,12 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
                 if silent && zeros >= idle_after {
                     // `buf` already holds the silence the chain would send.
                     counters.idle.fetch_add(n as u64, Relaxed);
+                    levels.silence(n, rate);
                 } else {
                     let t = Instant::now();
-                    chain.process(buf);
+                    let mic_energy = buf.iter().map(|x| x * x).sum::<f32>();
+                    energy.fill(0.);
+                    chain.process_metered(buf, &mut energy);
                     if slower > 1. {
                         // Busy, as a slower core would be, and pausing as
                         // the loop does.
@@ -291,6 +300,7 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
                     let ns = took.as_nanos() as u64;
                     counters.busy_ns.fetch_add(ns, Relaxed);
                     counters.worst_ns.fetch_max(ns, Relaxed);
+                    levels.update(n, rate, mic_energy, &energy);
                     if let Some(g) = &mut governor {
                         if g.light() {
                             counters.light.fetch_add(n as u64, Relaxed);
@@ -303,6 +313,7 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
                             Some(Switch::Full) => chain.set_light(false),
                             None => {}
                         }
+                        levels.set_light(g.light(), g.retry_at());
                     }
                 }
                 zeros = if silent { zeros.saturating_add(n) } else { 0 };
@@ -368,6 +379,7 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
         rate,
         chain_latency,
         counters,
+        levels,
         stop,
         worker: Some((thread, join)),
         recorder,
@@ -375,7 +387,45 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
     Ok((live, input, output))
 }
 
+/// The worker's levels and counters, for other threads: the tray icon,
+/// the popup. Reading never disturbs the worker.
+#[derive(Clone)]
+pub struct Probe {
+    pub rate: u32,
+    counters: Arc<Counters>,
+    levels: Arc<Levels>,
+}
+
+impl Probe {
+    pub fn levels(&self) -> Reading {
+        self.levels.read()
+    }
+
+    /// Samples captured from the mic so far: unchanged, it sends nothing.
+    pub fn captured(&self) -> u64 {
+        self.counters.captured.load(Relaxed)
+    }
+
+    /// The time spent in the chain so far.
+    pub fn busy(&self) -> Duration {
+        Duration::from_nanos(self.counters.busy_ns.load(Relaxed))
+    }
+
+    /// Times the output ran dry so far.
+    pub fn gaps(&self) -> u64 {
+        self.counters.gaps.load(Relaxed)
+    }
+}
+
 impl Live {
+    pub fn probe(&self) -> Probe {
+        Probe {
+            rate: self.rate,
+            counters: self.counters.clone(),
+            levels: self.levels.clone(),
+        }
+    }
+
     pub fn stats(&self) -> Stats {
         let c = &self.counters;
         Stats {
@@ -544,6 +594,32 @@ mod tests {
         }
         // The margin, rounded up to whole blocks.
         assert!(shift >= 480 && shift < 480 + block, "shift {shift}");
+    }
+
+    /// The meters see the mic and each stage's output.
+    #[test]
+    fn the_probe_reads_the_levels() {
+        let (live, mut input, mut output) =
+            start(eq_chain(), Worker::default(), margin(0)).unwrap();
+        let probe = live.probe();
+        assert_eq!(probe.levels().pieces, 0);
+        // A sine at 0.3: -13.5 dBFS.
+        let x: Vec<f32> = (0..9600).map(|i| 0.3 * (i as f32 * 0.031).sin()).collect();
+        for b in x.chunks(480) {
+            input.push(b.iter().copied());
+            while live.stats().processed < live.stats().captured {
+                thread::yield_now();
+            }
+            output.pull(b.len(), |_| {});
+        }
+        let r = probe.levels();
+        assert!(r.pieces > 0);
+        assert!((r.mic + 13.5).abs() < 0.5, "{r:?}");
+        // The EQ's bell is at 1 kHz, the sine at 237 Hz: about as loud after.
+        assert_eq!(r.stages.len(), 2);
+        assert!(r.stages.iter().all(|&db| (db + 13.5).abs() < 3.), "{r:?}");
+        assert!(!r.light && r.retry_in.is_none());
+        assert_eq!(probe.captured(), 9600);
     }
 
     /// Sound, two seconds of digital silence, sound: the chain idles for
