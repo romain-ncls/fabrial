@@ -1,0 +1,13 @@
+[package]
+name = "fabrial-tray"
+version = "0.1.0"
+description = "fabrial's tray icon: a tuning fork that rings while you talk"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+# The same version GPUI uses, so the binary builds it once. Without text,
+# fonts or images: the icon is plain shapes.
+resvg = { version = "0.49", default-features = false }
