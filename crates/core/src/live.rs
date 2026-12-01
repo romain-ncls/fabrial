@@ -358,13 +358,14 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
         least: usize::MAX,
         read: 0,
     };
+    let apps = Apps::default();
     let recorder = match (record, pairs_rx) {
         (Some(opts), Some(rx)) => {
-            let played = {
-                let counters = counters.clone();
-                move || counters.played.load(Relaxed)
+            let listening = {
+                let apps = apps.clone();
+                move || !apps.get().is_empty()
             };
-            match recorder::spawn(opts, rate, chain_latency, rx, played, lost, stop.clone()) {
+            match recorder::spawn(opts, rate, chain_latency, rx, listening, lost, stop.clone()) {
                 Ok(r) => Some(r),
                 Err(e) => {
                     stop.store(true, Relaxed);
@@ -381,7 +382,7 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
         chain_latency,
         counters,
         levels,
-        apps: Apps::default(),
+        apps,
         stop,
         worker: Some((thread, join)),
         recorder,
@@ -768,12 +769,13 @@ mod tests {
         assert_eq!(s.gaps, 0);
     }
 
-    #[test]
-    fn records_what_an_app_hears() {
-        let dir = std::env::temp_dir().join(format!("fabrial-live-rec-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    /// Runs a recording fabrial on silence, a second of sound, silence, its
+    /// output read throughout, with or without an app linked to it. The
+    /// call folders it made, in `dir`.
+    fn record(dir: &std::path::Path, app: bool) -> Vec<std::path::PathBuf> {
+        let _ = std::fs::remove_dir_all(dir);
         let record = RecordOptions {
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             max_bytes: u64::MAX,
             chain_text: "the chain".into(),
         };
@@ -792,12 +794,15 @@ mod tests {
             },
         )
         .unwrap();
+        if app {
+            live.apps().set(vec!["an app".into()]);
+        }
         for b in x.chunks(480) {
             input.push(b.iter().copied());
             while live.stats().processed < live.stats().captured {
                 thread::yield_now();
             }
-            // An app reads fabrial's mic: a call.
+            // PipeWire reads fabrial's mic whether an app is linked or not.
             output.pull(b.len(), |_| {});
             // About ten times real time: the recorder empties its ring every
             // 20 ms, and a mic never sends seconds of audio at once.
@@ -805,11 +810,15 @@ mod tests {
         }
         // Closing ends the call and its files.
         drop(live);
+        std::fs::read_dir(dir)
+            .map(|d| d.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default()
+    }
 
-        let calls: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
+    #[test]
+    fn records_what_an_app_hears() {
+        let dir = std::env::temp_dir().join(format!("fabrial-live-rec-{}", std::process::id()));
+        let calls = record(&dir, true);
         assert_eq!(calls.len(), 1, "{calls:?}");
         let lines: Vec<String> = std::fs::read_to_string(calls[0].join("passages.txt"))
             .unwrap()
@@ -831,5 +840,15 @@ mod tests {
         assert_eq!(n, len("processed.flac"));
         assert!((n as i64 - 3 * 48_000).abs() <= 480 * 2, "{n}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// No app linked, no call: what you say nearby isn't recorded, even
+    /// though PipeWire reads fabrial's mic.
+    #[test]
+    fn nothing_is_recorded_without_an_app() {
+        let dir = std::env::temp_dir().join(format!("fabrial-live-norec-{}", std::process::id()));
+        let calls = record(&dir, false);
+        assert!(calls.is_empty(), "{calls:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

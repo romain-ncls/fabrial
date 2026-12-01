@@ -1,7 +1,10 @@
 //! The recorder: during calls, what fabrial gets from the mic and what it
 //! sends, side by side, keeping only the passages worth listening to.
 //!
-//! - **During calls:** while an app reads fabrial's mic. Each call goes to
+//! - **During calls:** while an app is linked to fabrial's mic (as the
+//!   audio system reports it, `live::Apps`; level meters don't count).
+//!   Being read isn't enough: PipeWire runs fabrial's mic with the mic it
+//!   reads, listened to or not. Each call goes to
 //!   a folder named after its first passage (local time):
 //!   - `raw.flac`: the mic as fabrial got it;
 //!   - `processed.flac`: what fabrial sent, sample-aligned with `raw.flac`
@@ -48,8 +51,8 @@ const POST: u64 = 100;
 /// A background-noise sample: its length in windows, and how often.
 const NOISE_WINDOWS: u64 = 1000;
 const NOISE_EVERY: Duration = Duration::from_secs(5 * 60);
-/// A call is on while its output was read this recently, and ends (its
-/// files are closed) once it hasn't been for this long.
+/// A call is on while an app was linked this recently, and ends (its
+/// files are closed) once none has been for this long.
 const ACTIVE_FOR: Duration = Duration::from_secs(2);
 const CALL_GAP: Duration = Duration::from_secs(30);
 
@@ -66,14 +69,14 @@ pub struct RecordOptions {
 
 /// Starts the recorder's thread. `pairs` brings (mic, output) samples in
 /// the order the chain processed them, the output `latency` samples late;
-/// `played` counts samples apps read from fabrial's mic; `lost` counts
+/// `listening` says whether an app is linked to fabrial's mic; `lost` counts
 /// pairs the chain's thread couldn't hand over.
 pub(crate) fn spawn(
     opts: RecordOptions,
     rate: u32,
     latency: usize,
     mut pairs: Consumer<[f32; 2]>,
-    played: impl Fn() -> u64 + Send + 'static,
+    listening: impl Fn() -> bool + Send + 'static,
     lost: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>> {
@@ -88,16 +91,13 @@ pub(crate) fn spawn(
         .name("fabrial-recorder".into())
         .spawn(move || {
             let mut rec = Recorder::new(opts, rate, latency);
-            let mut last_played = played();
             let mut active_at: Option<Instant> = None;
             loop {
                 let stopping = stop.load(Relaxed);
-                // The pairs first, then whether apps read: samples an app
-                // read right after they arrived count as in the call.
+                // The pairs first, then whether an app listens: samples
+                // that arrived just before it was linked count as in the call.
                 let n = pairs.slots();
-                let p = played();
-                if p != last_played {
-                    last_played = p;
+                if listening() {
                     active_at = Some(Instant::now());
                 }
                 let active = active_at.is_some_and(|t| t.elapsed() < ACTIVE_FOR);
