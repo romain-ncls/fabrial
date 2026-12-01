@@ -11,7 +11,9 @@ anyhow.workspace = true
 claxon = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
 fabrial-core = { path = "../core" }
+fabrial-popup = { path = "../popup" }
 hound = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fabrial-pipewire = { path = "../pipewire" }
+fabrial-tray = { path = "../tray" }

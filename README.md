@@ -58,6 +58,12 @@ prints the CPU the chain takes, the buffer it adds, and any gaps.
   longer if it's still too slow when it comes back. The room comes
   through, but your voice doesn't cut. The log says how long it was
   skipped.
+- **The tray icon**, a tuning fork, shows what fabrial does: grey when no
+  app listens, blue in a call, light blue and ringing while you talk,
+  with bars for the room's noise and an amber dot when the noise removal
+  stepped aside. Hovering names the apps listening. A click opens a
+  popup (`fabrial popup`, the same binary; still a sketch). Without a
+  panel to show it, fabrial runs without it; `--no-tray` leaves it out.
 
 Apps keep picking the headset. Whenever an app records from the mic fabrial
 reads, fabrial moves it onto its own mic, and puts it back on exit. It

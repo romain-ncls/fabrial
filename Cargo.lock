@@ -1720,6 +1720,8 @@ dependencies = [
  "claxon",
  "fabrial-core",
  "fabrial-pipewire",
+ "fabrial-popup",
+ "fabrial-tray",
  "hound",
 ]
 
@@ -1763,6 +1765,7 @@ name = "fabrial-tray"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "fabrial-core",
  "ksni",
  "resvg",
 ]

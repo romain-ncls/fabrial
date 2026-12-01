@@ -37,9 +37,9 @@
 //! None of this is tied to an audio system: PipeWire's streams call it on
 //! Linux, and other systems' callbacks can later.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
@@ -122,6 +122,7 @@ pub struct Live {
     pub chain_latency: usize,
     counters: Arc<Counters>,
     levels: Arc<Levels>,
+    apps: Apps,
     stop: Arc<AtomicBool>,
     worker: Option<(Thread, Join)>,
     recorder: Option<JoinHandle<()>>,
@@ -380,6 +381,7 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
         chain_latency,
         counters,
         levels,
+        apps: Apps::default(),
         stop,
         worker: Some((thread, join)),
         recorder,
@@ -387,18 +389,41 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
     Ok((live, input, output))
 }
 
-/// The worker's levels and counters, for other threads: the tray icon,
-/// the popup. Reading never disturbs the worker.
+/// The apps reading fabrial's mic, by name, as the audio system reports
+/// them. Shared between threads; the audio system's side sets it.
+#[derive(Clone, Default)]
+pub struct Apps(Arc<Mutex<Vec<String>>>);
+
+impl Apps {
+    pub fn get(&self) -> Vec<String> {
+        self.0.lock().map(|a| a.clone()).unwrap_or_default()
+    }
+
+    pub fn set(&self, apps: Vec<String>) {
+        if let Ok(mut a) = self.0.lock() {
+            *a = apps;
+        }
+    }
+}
+
+/// The worker's levels and counters, and the apps listening, for other
+/// threads: the tray icon, the popup. Reading never disturbs the worker.
 #[derive(Clone)]
 pub struct Probe {
     pub rate: u32,
     counters: Arc<Counters>,
     levels: Arc<Levels>,
+    apps: Apps,
 }
 
 impl Probe {
     pub fn levels(&self) -> Reading {
         self.levels.read()
+    }
+
+    /// The apps reading fabrial's mic.
+    pub fn apps(&self) -> Vec<String> {
+        self.apps.get()
     }
 
     /// Samples captured from the mic so far: unchanged, it sends nothing.
@@ -409,6 +434,11 @@ impl Probe {
     /// The time spent in the chain so far.
     pub fn busy(&self) -> Duration {
         Duration::from_nanos(self.counters.busy_ns.load(Relaxed))
+    }
+
+    /// Samples apps read from the output so far: unchanged, no app listens.
+    pub fn played(&self) -> u64 {
+        self.counters.played.load(Relaxed)
     }
 
     /// Times the output ran dry so far.
@@ -423,7 +453,13 @@ impl Live {
             rate: self.rate,
             counters: self.counters.clone(),
             levels: self.levels.clone(),
+            apps: self.apps.clone(),
         }
+    }
+
+    /// Where the audio system says which apps read fabrial's mic.
+    pub fn apps(&self) -> Apps {
+        self.apps.clone()
     }
 
     pub fn stats(&self) -> Stats {

@@ -56,7 +56,7 @@ pub fn run(opts: Options) -> Result<()> {
             }
         }
         let opened = match catchers {
-            Ok(()) => cx.open_window(layer_shell(), build.clone()).map(|_| ()),
+            Ok(()) => cx.open_window(layer_shell(), build).map(|_| ()),
             Err(e) => Err(e),
         };
         if let Err(e) = opened {
@@ -394,7 +394,7 @@ fn curve(b: &mut PathBuilder, p: &[Point<Pixels>]) {
 fn line(p: &[Point<Pixels>], width: f32) -> Result<gpui::Path> {
     let mut b = PathBuilder::stroke(px(width));
     curve(&mut b, p);
-    Ok(b.build()?)
+    b.build()
 }
 
 fn area(p: &[Point<Pixels>], bounds: Bounds<Pixels>) -> Result<gpui::Path> {
@@ -403,7 +403,7 @@ fn area(p: &[Point<Pixels>], bounds: Bounds<Pixels>) -> Result<gpui::Path> {
     b.line_to(bounds.bottom_right());
     b.line_to(bounds.bottom_left());
     b.close();
-    Ok(b.build()?)
+    b.build()
 }
 
 /// The tuning fork, `side` pixels square, centred in `bounds`: its fill

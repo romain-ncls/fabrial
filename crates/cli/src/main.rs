@@ -1,7 +1,10 @@
 mod audio;
+mod popup;
 mod render;
 #[cfg(target_os = "linux")]
 mod run;
+#[cfg(target_os = "linux")]
+mod tray;
 
 use std::path::PathBuf;
 
@@ -23,6 +26,8 @@ enum Command {
     /// from.
     #[cfg(target_os = "linux")]
     Run(run::Args),
+    /// Opens the window a click on the tray icon opens.
+    Popup(popup::Args),
 }
 
 fn main() -> Result<()> {
@@ -30,6 +35,7 @@ fn main() -> Result<()> {
         Command::Render(a) => render::run(a),
         #[cfg(target_os = "linux")]
         Command::Run(a) => run::run(a),
+        Command::Popup(a) => popup::run(a),
     }
 }
 

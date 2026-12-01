@@ -23,6 +23,7 @@
 //! carry audio (see docs/roadmap.md). Everything PipeWire-specific stays in
 //! this crate so that move only touches it.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::io::Cursor;
 use std::rc::Rc;
@@ -30,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use fabrial_core::ChainFile;
-use fabrial_core::live::{self, Input, Live, Output, Stats};
+use fabrial_core::live::{self, Input, Live, Output, Probe, Stats};
 use fabrial_core::recorder::RecordOptions;
 use pipewire as pw;
 use pw::loop_::Signal;
@@ -43,6 +44,9 @@ use spa::pod::{Object, Pod, Value};
 
 mod mover;
 mod realtime;
+
+/// What `Options::started` runs.
+pub type Started = Box<dyn FnOnce(Probe) -> Box<dyn Any>>;
 
 /// The name apps show for the virtual mic. Its node, what `pactl` and
 /// `pw-record --target` use, is this name with `_source` added.
@@ -68,6 +72,9 @@ pub struct Options {
     pub no_light: bool,
     /// For tests: makes the chain this many times slower.
     pub slower: f32,
+    /// Called once the chain runs, with its probe; what it returns is kept
+    /// until fabrial stops (the tray icon).
+    pub started: Option<Started>,
 }
 
 /// Runs until Ctrl-C or SIGTERM.
@@ -121,12 +128,17 @@ pub fn run(opts: Options) -> Result<()> {
             slower: opts.slower,
         },
     )?;
+    // Dropped when `run` returns, after the streams.
+    let _started = opts.started.map(|f| f(live.probe()));
     let group = format!("fabrial-{}", std::process::id());
     let own: mover::OwnIds = Rc::new(Cell::new((u32::MAX, u32::MAX)));
-    let mover = match opts.move_apps {
-        true => Some(Rc::new(mover::Mover::new(&core, own.clone())?)),
-        false => None,
-    };
+    // It always watches which apps listen; it moves them only when asked.
+    let mover = Some(Rc::new(mover::Mover::new(
+        &core,
+        own.clone(),
+        opts.move_apps,
+        live.apps(),
+    )?));
 
     let mut props = stream_props(&group);
     props.insert(*pw::keys::MEDIA_CATEGORY, "Capture");

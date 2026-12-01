@@ -53,6 +53,10 @@ pub struct Args {
         env = "FABRIAL_RECORD_MAX_GB"
     )]
     record_max_gb: f64,
+    /// No tray icon. Without a panel to show it, fabrial runs without one
+    /// anyway.
+    #[arg(long)]
+    no_tray: bool,
     /// For tests: makes the chain this many times slower, as on a laptop
     /// that overheats.
     #[arg(long, hide = true, value_name = "FACTOR", default_value_t = 1.)]
@@ -76,6 +80,7 @@ pub fn run(a: Args) -> Result<()> {
         }),
         false => None,
     };
+    let name = a.name.clone();
     fabrial_pipewire::run(fabrial_pipewire::Options {
         name: a.name,
         chain: ChainFile::load(&a.chain)?,
@@ -86,6 +91,19 @@ pub fn run(a: Args) -> Result<()> {
         record,
         no_light: a.test_no_light,
         slower: a.test_slower,
+        started: (!a.no_tray).then(|| tray(name)),
+    })
+}
+
+/// Shows the tray icon once the chain runs. Without a panel, or a session
+/// bus, fabrial runs on without it.
+fn tray(name: String) -> fabrial_pipewire::Started {
+    Box::new(move |probe| match crate::tray::start(&name, probe) {
+        Ok(tray) => Box::new(tray),
+        Err(e) => {
+            eprintln!("fabrial: no tray icon: {e:#}");
+            Box::new(())
+        }
     })
 }
 
