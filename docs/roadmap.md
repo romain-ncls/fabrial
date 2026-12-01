@@ -40,16 +40,20 @@
   - the service starts with PipeWire, before any graphical session, and
     keeps its main thread for PipeWire's loop;
   - the window's GPU memory is only taken while it's open.
-- **The window is GPUI** (Zed's UI library), through
-  [gpui-component](https://github.com/longbridge/gpui-kit); the tray icon
-  is [ksni](https://github.com/iovxw/ksni) (StatusNotifierItem, pure Rust,
+- **The window is GPUI** (Zed's UI library); the tray icon is
+  [ksni](https://github.com/iovxw/ksni) (StatusNotifierItem, pure Rust,
   no GTK).
   - GPUI draws on the GPU, so a live spectrum is cheap.
   - On Wayland, it opens a layer-shell surface: the popup appears by the
     tray, over every window, on the desktops that support it (KDE,
     Hyprland, Sway, COSMIC). GNOME gets a small ordinary window.
   - The `gpui` crate on crates.io is a year old, from before layer shell.
-    gpui-component pins `gpui-pre`, a recent snapshot of Zed's.
+    fabrial uses `gpui-pre`, a recent snapshot of Zed's, pinned.
+  - Plain GPUI, without a component library: the popup needs tabs, cards,
+    switches and a chart, all simple, and in its own style.
+    gpui-component would bring an editor's worth of dependencies
+    (tree-sitter, an LSP client, an audio library) for parts restyled
+    anyway.
 
 ## Phases
 
