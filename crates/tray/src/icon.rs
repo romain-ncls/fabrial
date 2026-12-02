@@ -65,13 +65,14 @@ const EDGE: &str = "#0C162C";
 /// Up to this size, the icon is drawn for small sizes (`small_svg`).
 pub const SMALL_UP_TO: u32 = 20;
 
-/// The fork for small sizes, on a 16-pixel grid: a solid silhouette, its
-/// prongs 2 px wide with a 2 px gap between them, on whole pixels. Drawn
-/// as the larger icon, the gap closes and the outline blurs into the fill.
-const SMALL_FORK: &str = "M5 9V2A1 1 0 0 1 7 2V9A1 1 0 0 0 9 9V2A1 1 0 0 1 11 2V9\
-    A3 3 0 0 1 9 11.83V14.5A1 1 0 0 1 7 14.5V11.83A3 3 0 0 1 5 9Z";
-const SMALL_NEAR: &str = "M3.2 3.2Q2 5.5 3.2 7.8M12.8 3.2Q14 5.5 12.8 7.8";
-const SMALL_FAR: &str = "M1.2 2.2Q-0.2 5.5 1.2 8.8M14.8 2.2Q16.2 5.5 14.8 8.8";
+/// The fork for small sizes, on a 16-pixel grid: a solid silhouette, bold,
+/// its prongs 3 px wide with a 2 px gap between them, on whole pixels.
+/// Drawn as the larger icon, the gap closes and the outline blurs into the
+/// fill.
+const SMALL_FORK: &str = "M4 8.5V2.5A1.5 1.5 0 0 1 7 2.5V8.5A1 1 0 0 0 9 8.5V2.5\
+    A1.5 1.5 0 0 1 12 2.5V8.5A4 4 0 0 1 9 12.37V14.5A1 1 0 0 1 7 14.5V12.37A4 4 0 0 1 4 8.5Z";
+const SMALL_NEAR: &str = "M2.3 3.2Q1.1 5.5 2.3 7.8M13.7 3.2Q14.9 5.5 13.7 7.8";
+const SMALL_FAR: &str = "M0.6 2.2Q-0.8 5.5 0.6 8.8M15.4 2.2Q16.8 5.5 15.4 8.8";
 /// Talking, from the quietest step to the loudest: blue to nearly white.
 const SMALL_QUIET: (u8, u8, u8) = (0x6E, 0xA8, 0xFF);
 const SMALL_LOUD: (u8, u8, u8) = (0xD2, 0xE9, 0xFF);
@@ -216,7 +217,7 @@ fn small_svg(look: &Look, size: u32) -> String {
                         &mut s,
                         d,
                         format!(
-                            r#"fill="none" stroke="{color}" stroke-opacity="{opacity}" stroke-width="1.1" stroke-linecap="round""#
+                            r#"fill="none" stroke="{color}" stroke-opacity="{opacity}" stroke-width="1.3" stroke-linecap="round""#
                         ),
                     );
                 }
