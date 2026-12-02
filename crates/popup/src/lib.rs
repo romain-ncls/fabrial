@@ -23,6 +23,7 @@ mod feed;
 mod paint;
 mod view;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -75,6 +76,20 @@ const POINTER_WAIT: Duration = Duration::from_millis(250);
 pub fn run(opts: Options) -> Result<()> {
     let feed = feed::spawn(opts.name.clone());
     gpui_platform::application().run(move |cx: &mut App| {
+        // Inter, in the binary: the popup looks the same whatever fonts the
+        // system has. (SIL Open Font License, fonts/Inter-OFL.txt.)
+        let fonts = [
+            include_bytes!("../fonts/Inter-Regular.ttf").as_slice(),
+            include_bytes!("../fonts/Inter-Medium.ttf"),
+            include_bytes!("../fonts/Inter-SemiBold.ttf"),
+            include_bytes!("../fonts/Inter-Bold.ttf"),
+        ];
+        if let Err(e) = cx
+            .text_system()
+            .add_fonts(fonts.into_iter().map(Cow::Borrowed).collect())
+        {
+            eprintln!("fabrial: the popup's font: {e:#}");
+        }
         let (close_after, start) = (opts.close_after, opts.start);
         let build = move |window: &mut Window, cx: &mut App| {
             let feed = feed.clone();

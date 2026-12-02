@@ -54,6 +54,9 @@ mod color {
 const TALKING_DB: f32 = -45.;
 const LOUDEST_DB: f32 = -10.;
 
+/// How often the popup is redrawn: as often as the service sends updates.
+const FRAME: Duration = Duration::from_millis(33);
+
 #[derive(Clone, Copy, PartialEq, Default)]
 pub enum Tab {
     #[default]
@@ -86,6 +89,17 @@ impl Popup {
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // Redrawn as often as the service sends updates: smoother would only
+        // cost more: 60 fps took 10% of a core, this takes 5%.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(FRAME).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self {
             feed,
             tab: start.tab,
@@ -111,7 +125,7 @@ impl Popup {
                 continue;
             }
             for (v, &t) in shown.iter_mut().zip(target) {
-                let k = if t > *v { 0.6 } else { 0.08 };
+                let k = if t > *v { 0.75 } else { 0.15 };
                 *v += k * (t - *v);
             }
         }
@@ -119,14 +133,13 @@ impl Popup {
 }
 
 impl Render for Popup {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self
             .close_after
             .is_some_and(|after| self.start.elapsed() >= after)
         {
             cx.quit();
         }
-        window.request_animation_frame();
         let feed = self.feed.lock().map(|f| f.clone()).unwrap_or_default();
         self.smooth(&feed);
         if let Some(u) = &feed.update {
@@ -156,6 +169,7 @@ impl Render for Popup {
             .border_1()
             .border_color(rgba(color::EDGE))
             .rounded(px(16.))
+            .font_family("Inter")
             .text_color(rgb(color::TEXT))
             .text_size(px(13.))
             .child(header(&feed))
