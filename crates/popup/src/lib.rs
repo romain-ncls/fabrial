@@ -14,14 +14,17 @@
 //!   and a click on it closes the popup. A second click on the tray icon
 //!   lands there too, so the icon toggles the popup.
 //!
-//! Where it goes: by the screen corner nearest the click, under the icon,
-//! when the panel says where the click was. Otherwise (some panels send
-//! 0, 0), the bottom right corner of the screen the compositor picks.
+//! Where it goes: by the screen corner nearest the click, under the icon.
+//! Some panels say where the click was; for the others (they send 0, 0),
+//! the catcher under the pointer learns where it is as it appears. Without
+//! either, the bottom right corner of the screen the compositor picks.
 
 mod feed;
 mod paint;
 mod view;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -29,9 +32,9 @@ use gpui::layer_shell::{
     Anchor, KeyboardInteractivity, Layer, LayerShellNotSupportedError, LayerShellOptions,
 };
 use gpui::{
-    App, Bounds, Context, DisplayId, IntoElement, MouseButton, Pixels, Render, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, prelude::*,
-    px, size,
+    App, Bounds, Context, DisplayId, IntoElement, MouseButton, MouseMoveEvent, Pixels, Point,
+    Render, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div,
+    point, prelude::*, px, size,
 };
 
 /// The popup's size, in logical pixels.
@@ -62,6 +65,12 @@ pub struct Start {
 
 pub use view::Tab;
 
+/// Opens the popup, once, given where the click was.
+type Opener = Rc<RefCell<Option<Box<dyn FnOnce(Option<Point<Pixels>>, &mut App)>>>>;
+
+/// How long to wait for the pointer's place before opening in the corner.
+const POINTER_WAIT: Duration = Duration::from_millis(250);
+
 /// Opens the popup and returns when it closes.
 pub fn run(opts: Options) -> Result<()> {
     let feed = feed::spawn(opts.name.clone());
@@ -71,36 +80,66 @@ pub fn run(opts: Options) -> Result<()> {
             let feed = feed.clone();
             cx.new(|cx| view::Popup::new(window, cx, feed, close_after, start))
         };
-        // The catchers, on the layer under the popup's, then the popup.
-        let mut catchers = Ok(());
+        let fallback = build.clone();
+        let open: Opener = Rc::new(RefCell::new(Some(Box::new(move |at, cx: &mut App| {
+            let opened = cx.open_window(layer_shell(placement(at, cx)), build.clone());
+            if let Err(e) = opened {
+                ordinary_or_quit(e, build, cx);
+            }
+        }))));
+        // The catchers first, on the layer under the popup's.
         for display in cx.displays() {
+            let (origin, opener) = (display.bounds().origin, open.clone());
             let opened = cx.open_window(catcher(display.bounds(), display.id()), |_, cx| {
-                cx.new(|_| Catcher)
+                cx.new(|_| Catcher {
+                    origin,
+                    open: opener,
+                })
             });
             if let Err(e) = opened {
-                catchers = Err(e);
-                break;
+                open.borrow_mut().take();
+                ordinary_or_quit(e, fallback, cx);
+                return;
             }
         }
-        let opened = match catchers {
-            Ok(()) => {
-                let options = layer_shell(placement(opts.at, cx));
-                cx.open_window(options, build.clone()).map(|_| ())
-            }
-            Err(e) => Err(e),
-        };
-        if let Err(e) = opened {
-            let result = match e.downcast_ref::<LayerShellNotSupportedError>() {
-                Some(_) => cx.open_window(ordinary_window(), build).map(|_| ()),
-                None => Err(e),
-            };
-            if let Err(e) = result {
-                eprintln!("fabrial: can't open the popup: {e:#}");
-                cx.quit();
-            }
+        match opts.at {
+            Some((x, y)) => open_once(&open, Some(point(px(x as f32), px(y as f32))), cx),
+            // The catcher under the pointer hears where it is as it appears
+            // (`Catcher`), which is where the click was; without that, the
+            // corner.
+            None => cx
+                .spawn(async move |cx| {
+                    cx.background_executor().timer(POINTER_WAIT).await;
+                    cx.update(|cx| open_once(&open, None, cx));
+                })
+                .detach(),
         }
     });
     Ok(())
+}
+
+fn open_once(open: &Opener, at: Option<Point<Pixels>>, cx: &mut App) {
+    let f = open.borrow_mut().take();
+    if let Some(f) = f {
+        f(at, cx);
+    }
+}
+
+/// Without layer shell (GNOME), an ordinary window; any other failure ends
+/// the popup.
+fn ordinary_or_quit(
+    e: anyhow::Error,
+    build: impl FnOnce(&mut Window, &mut App) -> gpui::Entity<view::Popup> + 'static,
+    cx: &mut App,
+) {
+    let result = match e.downcast_ref::<LayerShellNotSupportedError>() {
+        Some(_) => cx.open_window(ordinary_window(), build).map(|_| ()),
+        None => Err(e),
+    };
+    if let Err(e) = result {
+        eprintln!("fabrial: can't open the popup: {e:#}");
+        cx.quit();
+    }
 }
 
 /// Where the popup goes: its anchor, its margins (top, right, bottom,
@@ -111,17 +150,16 @@ struct Placement {
     display: Option<DisplayId>,
 }
 
-fn placement(at: Option<(i32, i32)>, cx: &App) -> Placement {
+fn placement(at: Option<Point<Pixels>>, cx: &App) -> Placement {
     let m = px(MARGIN);
     let corner = Placement {
         anchor: Anchor::BOTTOM | Anchor::RIGHT,
         margin: (px(0.), m, m, px(0.)),
         display: None,
     };
-    let Some((x, y)) = at else {
+    let Some(p) = at else {
         return corner;
     };
-    let p = point(px(x as f32), px(y as f32));
     let Some(display) = cx.displays().into_iter().find(|d| d.bounds().contains(&p)) else {
         return corner;
     };
@@ -209,13 +247,24 @@ fn ordinary_window() -> WindowOptions {
     }
 }
 
-struct Catcher;
+/// A screen's catcher. It also tells where the pointer is: it learns that
+/// when it appears under the pointer, which is where the tray icon was
+/// clicked, and the popup opens there.
+struct Catcher {
+    /// The screen's top left corner, to place the pointer on the screen.
+    origin: Point<Pixels>,
+    open: Opener,
+}
 
 impl Render for Catcher {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let (origin, open) = (self.origin, self.open.clone());
         div()
             .id("catcher")
             .size_full()
+            .on_mouse_move(move |e: &MouseMoveEvent, _, cx| {
+                open_once(&open, Some(origin + e.position), cx)
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.quit())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.quit())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.quit())
