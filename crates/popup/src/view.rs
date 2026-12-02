@@ -601,6 +601,8 @@ impl Popup {
     }
 
     fn chain(&self, h: &Hello, u: &Update, cx: &mut Context<Self>) -> AnyElement {
+        // The line's dashes move with time (`flow`).
+        let t = self.start.elapsed().as_secs_f32();
         let label = |text: String, lit: bool| {
             div()
                 .flex()
@@ -612,7 +614,10 @@ impl Popup {
                         div()
                             .size(px(8.))
                             .rounded_full()
-                            .when(lit, |d| d.bg(rgb(color::BLUE)))
+                            .when(lit, |d| {
+                                d.bg(rgb(color::BLUE))
+                                    .shadow(vec![glow(rgb(color::BLUE).into(), 8.)])
+                            })
                             .when(!lit, |d| d.border_2().border_color(rgb(0x6F82B0))),
                     ),
                 )
@@ -648,8 +653,10 @@ impl Popup {
                     .top(px(8.))
                     .bottom(px(8.))
                     .w(px(2.))
-                    .rounded(px(1.))
-                    .bg(rgba(0x5B9BFF66)),
+                    .child(
+                        canvas(|_, _, _| (), move |b, (), window, _| flow(b, t, window))
+                            .size_full(),
+                    ),
             )
             .child(label("Headset mic".into(), false))
             .child(
@@ -714,7 +721,11 @@ impl Popup {
                         .rounded_full()
                         .bg(Hsla::from(dot).opacity(if aside { 1. } else { 0.35 + 0.65 * lvl }))
                         .border_2()
-                        .border_color(rgb(color::BG)),
+                        .border_color(rgb(color::BG))
+                        // It glows with the stage's level, as a light would.
+                        .when(aside || lvl > 0.4, |d| {
+                            d.shadow(vec![glow(Hsla::from(dot), 4. + 8. * lvl)])
+                        }),
                 ),
             )
             .child(
@@ -817,6 +828,38 @@ impl Popup {
                         )
                     }),
             )
+    }
+}
+
+/// The chain's line: dashes flowing down it, from the mic to the apps, as
+/// the sound does. Lit 6 px, dim 6 px, moving 26 px a second.
+fn flow(bounds: gpui::Bounds<gpui::Pixels>, t: f32, window: &mut Window) {
+    const PERIOD: f32 = 12.;
+    const LIT: f32 = 6.;
+    window.paint_quad(gpui::fill(bounds, rgba(0x5B9BFF26)));
+    let height = f32::from(bounds.size.height);
+    let mut y = (t * 26.) % PERIOD - PERIOD;
+    while y < height {
+        let (top, bottom) = (y.max(0.), (y + LIT).min(height));
+        if bottom > top {
+            let dash = gpui::Bounds {
+                origin: bounds.origin + gpui::point(px(0.), px(top)),
+                size: gpui::size(bounds.size.width, px(bottom - top)),
+            };
+            window.paint_quad(gpui::fill(dash, rgba(0x5B9BFFBF)));
+        }
+        y += PERIOD;
+    }
+}
+
+/// A soft glow around a dot, of its colour.
+fn glow(color: Hsla, radius: f32) -> gpui::BoxShadow {
+    gpui::BoxShadow {
+        color: color.opacity(0.8),
+        offset: gpui::point(px(0.), px(0.)),
+        blur_radius: px(radius),
+        spread_radius: px(0.),
+        inset: false,
     }
 }
 
