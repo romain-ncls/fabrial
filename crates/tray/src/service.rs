@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use fabrial_core::live::Probe;
-use fabrial_core::meter::{Meter, Status, TALKING_DB};
+use fabrial_core::meter::{Meter, Status, loudness};
 use ksni::blocking::TrayMethods;
 
 use crate::icon::{self, LEVELS, Look, State};
@@ -22,12 +22,8 @@ use crate::icon::{self, LEVELS, Look, State};
 const EVERY: Duration = Duration::from_millis(50);
 /// The panel redraws the icon at each change: at most this often.
 const AT_MOST_EVERY: Duration = Duration::from_millis(100);
-/// The mic sent nothing for this long: it's gone (the headset is off).
-const MIC_GONE_AFTER: Duration = Duration::from_secs(2);
 /// The pictures the panel gets, in pixels; it scales the closest.
 const SIZES: [u32; 5] = [16, 20, 24, 32, 48];
-/// The talking steps go from `TALKING_DB` up to this.
-const LOUDEST_DB: f32 = -10.;
 
 /// What a click on the icon (or its menu's "Open") does, with where the
 /// panel says it was clicked: 0, 0 when it doesn't say.
@@ -56,10 +52,10 @@ pub fn spawn(name: &str, probe: Probe, on_click: OnClick) -> Result<Tray> {
         noise: 0,
         aside: false,
     };
+    let icons = pictures(&first);
     let item = Item {
         name: name.to_string(),
-        look: first,
-        icons: pictures(&first),
+        icons: icons.clone(),
         tip: tip(&first, None, &[]),
         on_click,
     };
@@ -72,7 +68,7 @@ pub fn spawn(name: &str, probe: Probe, on_click: OnClick) -> Result<Tray> {
         .name("fabrial-tray".into())
         .spawn({
             let stop = stop.clone();
-            move || watch(probe, handle, stop, first)
+            move || watch(probe, handle, stop, (first, icons))
         })
         .context("starting the tray icon's thread")?;
     Ok(Tray {
@@ -81,31 +77,28 @@ pub fn spawn(name: &str, probe: Probe, on_click: OnClick) -> Result<Tray> {
     })
 }
 
-fn watch(probe: Probe, handle: ksni::blocking::Handle<Item>, stop: Arc<AtomicBool>, first: Look) {
+/// Keeps the icon up to date; `first` is the look it shows, drawn.
+fn watch(
+    probe: Probe,
+    handle: ksni::blocking::Handle<Item>,
+    stop: Arc<AtomicBool>,
+    first: (Look, Vec<ksni::Icon>),
+) {
     let mut meter = Meter::new();
-    let mut cache = HashMap::from([(first, pictures(&first))]);
-    let start = Instant::now();
-    let mut captured = probe.captured();
-    let mut mic_at = start;
-    let mut shown = (first, tip(&first, None, &[]));
-    let mut shown_at = start;
+    let mut shown = (first.0, tip(&first.0, None, &[]));
+    let mut cache = HashMap::from([first]);
+    let mut shown_at = Instant::now();
     while !stop.load(Relaxed) {
         thread::sleep(EVERY);
         let now = Instant::now();
-        if probe.captured() != captured {
-            captured = probe.captured();
-            mic_at = now;
-        }
         let status = meter.update(&probe.levels(), now);
-        let mic = now.duration_since(mic_at) < MIC_GONE_AFTER;
         let apps = probe.apps();
-        let look = look_for(&status, mic, !apps.is_empty());
+        let look = look_for(&status, !apps.is_empty());
         let next = (look, tip(&look, status.retry_in, &apps));
         if next != shown && now.duration_since(shown_at) >= AT_MOST_EVERY {
             let icons = cache.entry(look).or_insert_with(|| pictures(&look)).clone();
             let text = next.1.clone();
             let updated = handle.update(move |item| {
-                item.look = look;
                 item.icons = icons;
                 item.tip = text;
             });
@@ -122,13 +115,14 @@ fn watch(probe: Probe, handle: ksni::blocking::Handle<Item>, stop: Arc<AtomicBoo
 
 /// The icon's look: talking only counts while an app listens, and the
 /// room's noise too.
-pub fn look_for(s: &Status, mic: bool, app: bool) -> Look {
+pub fn look_for(s: &Status, app: bool) -> Look {
+    let mic = s.mic_alive;
     let state = match (mic, app, s.talking) {
         (false, _, _) => State::NoMic,
         (true, false, _) => State::Ready,
         (true, true, false) => State::InCall,
         (true, true, true) => {
-            let k = (s.sent - TALKING_DB) / (LOUDEST_DB - TALKING_DB) * f32::from(LEVELS);
+            let k = loudness(s.sent) * f32::from(LEVELS);
             State::Talking((k.ceil() as u8).clamp(1, LEVELS))
         }
     };
@@ -189,7 +183,6 @@ fn pictures(look: &Look) -> Vec<ksni::Icon> {
 
 struct Item {
     name: String,
-    look: Look,
     icons: Vec<ksni::Icon>,
     tip: String,
     on_click: OnClick,
@@ -236,6 +229,7 @@ mod tests {
 
     fn status(talking: bool, sent: f32) -> Status {
         Status {
+            mic_alive: true,
             talking,
             sent,
             room: Some(-55.),
@@ -248,21 +242,22 @@ mod tests {
     #[test]
     fn the_look_follows_the_call() {
         let quiet = status(false, -120.);
-        assert_eq!(look_for(&quiet, false, true).state, State::NoMic);
-        assert_eq!(look_for(&quiet, true, false).state, State::Ready);
-        assert_eq!(look_for(&quiet, true, false).noise, 0);
-        assert_eq!(look_for(&quiet, true, true).state, State::InCall);
-        assert_eq!(look_for(&quiet, true, true).noise, 2);
+        let no_mic = Status {
+            mic_alive: false,
+            ..quiet.clone()
+        };
+        assert_eq!(look_for(&no_mic, true).state, State::NoMic);
+        assert_eq!(look_for(&quiet, false).state, State::Ready);
+        assert_eq!(look_for(&quiet, false).noise, 0);
+        assert_eq!(look_for(&quiet, true).state, State::InCall);
+        assert_eq!(look_for(&quiet, true).noise, 2);
         // Talking only counts while an app listens.
-        assert_eq!(
-            look_for(&status(true, -20.), true, false).state,
-            State::Ready
-        );
+        assert_eq!(look_for(&status(true, -20.), false).state, State::Ready);
     }
 
     #[test]
     fn louder_is_more_steps() {
-        let step = |sent| match look_for(&status(true, sent), true, true).state {
+        let step = |sent| match look_for(&status(true, sent), true).state {
             State::Talking(k) => k,
             s => panic!("{s:?}"),
         };

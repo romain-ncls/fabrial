@@ -6,7 +6,7 @@ use fabrial_popup::{Start, Tab};
 #[derive(clap::Args)]
 pub struct Args {
     /// The fabrial to show, by name (`fabrial run --name`).
-    #[arg(long, default_value = "fabrial")]
+    #[arg(long, default_value = fabrial_core::wire::DEFAULT_NAME)]
     name: String,
     /// Where the tray icon was clicked, as X,Y on the screen; 0,0 when the
     /// panel doesn't say.

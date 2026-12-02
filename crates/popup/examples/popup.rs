@@ -5,7 +5,9 @@ use std::time::Duration;
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
-    let name = args.next().unwrap_or_else(|| "fabrial".into());
+    let name = args
+        .next()
+        .unwrap_or_else(|| fabrial_core::wire::DEFAULT_NAME.into());
     let close_after = args
         .next()
         .map(|s| s.parse().map(Duration::from_secs_f32))

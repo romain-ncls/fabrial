@@ -66,15 +66,9 @@ fn find(binary: &str, entries: &[Entry]) -> Option<String> {
 
 /// The shown applications' entries, in the XDG data folders.
 fn entries() -> Vec<Entry> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    match std::env::var_os("XDG_DATA_HOME") {
-        Some(d) if !d.is_empty() => dirs.push(d.into()),
-        _ => {
-            if let Some(home) = std::env::var_os("HOME") {
-                dirs.push(PathBuf::from(home).join(".local/share"));
-            }
-        }
-    }
+    let mut dirs: Vec<PathBuf> = fabrial_core::xdg_home("XDG_DATA_HOME", ".local/share")
+        .into_iter()
+        .collect();
     let data = std::env::var("XDG_DATA_DIRS")
         .ok()
         .filter(|d| !d.is_empty())

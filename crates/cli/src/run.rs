@@ -6,7 +6,6 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use fabrial_core::ChainFile;
 use fabrial_core::recorder::RecordOptions;
-use fabrial_core::spectrum::Analyzer;
 use fabrial_core::wire::{Hello, StageInfo, TabsAt};
 
 #[derive(clap::Args)]
@@ -73,17 +72,19 @@ pub struct Args {
 
 pub fn run(a: Args) -> Result<()> {
     let record_dir = match a.record_dir {
-        Some(d) => d,
+        // Absolute: the popup opens it from another folder.
+        Some(d) => std::path::absolute(&d)
+            .with_context(|| format!("finding the folder {}", d.display()))?,
         None => default_record_dir()?,
     };
     // Where calls go is always known, so recording can be switched on
     // while fabrial runs.
-    let record = Some(RecordOptions {
+    let record = RecordOptions {
         dir: record_dir.clone(),
         max_bytes: (a.record_max_gb * 1e9) as u64,
         chain_text: std::fs::read_to_string(&a.chain)
             .with_context(|| format!("reading {}", a.chain.display()))?,
-    });
+    };
     // The switches as the popup left them, else as the flags say.
     let saved = crate::settings::load(&a.name);
     let recording = saved.record.unwrap_or(a.record);
@@ -120,13 +121,12 @@ fn hello(name: &str, chain: &ChainFile, record_dir: &std::path::Path) -> Hello {
                     kind: s.kind().to_string(),
                     name,
                     settings,
-                    heavy: s.kind() == "deepfilternet3",
+                    heavy: s.heavy(),
                 }
             })
             .collect(),
-        bands: Analyzer::new(chain.rate, crate::serve::BANDS)
-            .centres()
-            .to_vec(),
+        // The spectrum's, filled in by the socket (`serve`).
+        bands: Vec::new(),
         record_dir: record_dir.display().to_string(),
     }
 }
@@ -158,15 +158,8 @@ fn started(hello: Hello, tabs: TabsAt, tray: bool) -> fabrial_pipewire::Started 
 /// $XDG_DATA_HOME/fabrial/recordings, or ~/.local/share/fabrial/recordings:
 /// recordings are data to keep and listen to, not a cache.
 fn default_record_dir() -> Result<PathBuf> {
-    let data = match std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
-        // The spec ignores a relative path.
-        Some(d) if d.is_absolute() => d,
-        _ => {
-            let home =
-                std::env::var_os("HOME").context("no HOME to record into: give --record-dir")?;
-            PathBuf::from(home).join(".local/share")
-        }
-    };
+    let data = fabrial_core::xdg_home("XDG_DATA_HOME", ".local/share")
+        .context("no HOME to record into: give --record-dir")?;
     Ok(data.join("fabrial/recordings"))
 }
 

@@ -7,12 +7,14 @@
 //! width (a full-scale sine, 0 dB), and noise that falls 3 dB an octave,
 //! like a room's or a voice's, reads level across bands.
 
+/// The lowest level reported, in dB.
+pub use crate::levels::FLOOR_DB;
+use crate::levels::power_db;
+
 /// Samples per look: 85 ms at 48 kHz, 12 Hz per bin.
 pub const SIZE: usize = 4096;
 const LOWEST_HZ: f32 = 60.;
 const HIGHEST_HZ: f32 = 8000.;
-/// The lowest level reported, in dB.
-pub const FLOOR_DB: f32 = -120.;
 
 pub struct Analyzer {
     window: Vec<f32>,
@@ -74,12 +76,7 @@ impl Analyzer {
                 let power: f32 = (first..last)
                     .map(|k| self.re[k] * self.re[k] + self.im[k] * self.im[k])
                     .sum::<f32>();
-                let p = power * scale;
-                if p > 0. {
-                    (10. * p.log10()).max(FLOOR_DB)
-                } else {
-                    FLOOR_DB
-                }
+                power_db(power * scale)
             })
             .collect()
     }

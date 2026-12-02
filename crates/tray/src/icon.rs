@@ -18,6 +18,7 @@
 //! continuous value.
 
 use anyhow::{Context, Result};
+use fabrial_core::meter::waves;
 use resvg::{tiny_skia, usvg};
 
 /// The steps of the talking level.
@@ -112,8 +113,7 @@ pub fn svg(look: &Look, size: u32) -> String {
         }
         State::Talking(level) => {
             let level = f32::from(level.clamp(1, LEVELS)) / f32::from(LEVELS);
-            let near = (level * 2.2).min(1.);
-            let far = (level * 2.2 - 1.2).clamp(0., 1.);
+            let (near, far) = waves(level);
             // The dark edges first, under everything.
             let edge = |s: &mut String, d: &str, width: f32, opacity: f32| {
                 let attrs = format!(
@@ -209,8 +209,7 @@ fn small_svg(look: &Look, size: u32) -> String {
             );
             path(&mut s, SMALL_FORK, format!(r#"fill="{color}""#));
             let level = f32::from(level.clamp(1, LEVELS)) / f32::from(LEVELS);
-            let near = (level * 2.2).min(1.);
-            let far = (level * 2.2 - 1.2).clamp(0., 1.);
+            let (near, far) = waves(level);
             for (d, opacity) in [(SMALL_NEAR, near), (SMALL_FAR, far)] {
                 if opacity > 0. {
                     path(

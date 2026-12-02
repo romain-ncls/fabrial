@@ -12,7 +12,7 @@ url='https://github.com/romain-ncls/fabrial'
 license=(MIT)
 # The popup (GPUI) links xkbcommon and xcb, and loads Wayland's client
 # library and Vulkan's loader at run time.
-depends=(gcc-libs glibc libpipewire pipewire libxkbcommon libxcb wayland vulkan-icd-loader)
+depends=(gcc-libs glibc libpipewire pipewire libxkbcommon libxkbcommon-x11 libxcb wayland vulkan-icd-loader)
 optdepends=(
 	'vulkan-driver: the popup draws with Vulkan (without one, with OpenGL)'
 	'xdg-utils: the popup opens the recordings folder in the file manager'

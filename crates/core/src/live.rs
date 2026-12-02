@@ -335,17 +335,10 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
                 let (_, left) = out_tx.push_partial_slice(buf);
                 counters.skipped.fetch_add(left.len() as u64, Relaxed);
                 if let Some(tx) = pairs_tx.as_mut().filter(|_| record) {
-                    let room = tx.slots().min(n);
-                    if let Ok(chunk) = tx.write_chunk_uninit(room) {
-                        chunk.fill_from_iter(mic.iter().zip(buf.iter()).map(|(&m, &o)| [m, o]));
-                    }
-                    lost.fetch_add((n - room) as u64, Relaxed);
+                    lost.fetch_add(hand_over(tx, &mic[..n], buf) as u64, Relaxed);
                 }
                 if tap {
-                    let room = tap_tx.slots().min(n);
-                    if let Ok(chunk) = tap_tx.write_chunk_uninit(room) {
-                        chunk.fill_from_iter(mic.iter().zip(buf.iter()).map(|(&m, &o)| [m, o]));
-                    }
+                    hand_over(&mut tap_tx, &mic[..n], buf);
                 }
                 // Last: once counted, the output, the recorder and the tap
                 // have them.
@@ -382,14 +375,10 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
     let apps = Apps::default();
     let recorder = match (record, pairs_rx) {
         (Some(opts), Some(rx)) => {
-            let listening = {
-                let apps = apps.clone();
-                move || !apps.get().is_empty()
-            };
             let link = recorder::Link {
                 pairs: rx,
                 recording: recording.clone(),
-                listening,
+                apps: apps.clone(),
                 lost,
                 stop: stop.clone(),
             };
@@ -423,6 +412,16 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
     Ok((live, input, output))
 }
 
+/// Hands (mic, output) pairs to a ring, as many as fit; returns how many
+/// didn't.
+fn hand_over(tx: &mut Producer<[f32; 2]>, mic: &[f32], out: &[f32]) -> usize {
+    let room = tx.slots().min(out.len());
+    if let Ok(chunk) = tx.write_chunk_uninit(room) {
+        chunk.fill_from_iter(mic.iter().zip(out).map(|(&m, &o)| [m, o]));
+    }
+    out.len() - room
+}
+
 /// The apps reading fabrial's mic, by name, as the audio system reports
 /// them. Shared between threads; the audio system's side sets it.
 #[derive(Clone, Default)]
@@ -433,6 +432,11 @@ impl Apps {
         self.0.lock().map(|a| a.clone()).unwrap_or_default()
     }
 
+    /// No app reads fabrial's mic.
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().map_or(true, |a| a.is_empty())
+    }
+
     pub fn set(&self, apps: Vec<String>) {
         if let Ok(mut a) = self.0.lock() {
             *a = apps;
@@ -440,8 +444,7 @@ impl Apps {
     }
 }
 
-/// An on/off setting any thread can flip, the worker and the recorder
-/// follow: recording calls.
+/// An on/off setting any thread can flip: recording calls, moving apps.
 #[derive(Clone, Default)]
 pub struct Switch(Arc<AtomicBool>);
 
@@ -493,7 +496,6 @@ pub struct Probe {
     counters: Arc<Counters>,
     levels: Arc<Levels>,
     apps: Apps,
-    recording: Switch,
 }
 
 impl Probe {
@@ -506,11 +508,6 @@ impl Probe {
         self.apps.get()
     }
 
-    /// Calls are recorded.
-    pub fn recording(&self) -> bool {
-        self.recording.get()
-    }
-
     /// Samples captured from the mic so far: unchanged, it sends nothing.
     pub fn captured(&self) -> u64 {
         self.counters.captured.load(Relaxed)
@@ -519,11 +516,6 @@ impl Probe {
     /// The time spent in the chain so far.
     pub fn busy(&self) -> Duration {
         Duration::from_nanos(self.counters.busy_ns.load(Relaxed))
-    }
-
-    /// Samples apps read from the output so far: unchanged, no app listens.
-    pub fn played(&self) -> u64 {
-        self.counters.played.load(Relaxed)
     }
 
     /// How late fabrial's mic is on the one it reads: the chain's delay,
@@ -549,7 +541,6 @@ impl Live {
             counters: self.counters.clone(),
             levels: self.levels.clone(),
             apps: self.apps.clone(),
-            recording: self.recording.clone(),
         }
     }
 

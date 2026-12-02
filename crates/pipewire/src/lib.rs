@@ -27,13 +27,11 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::io::Cursor;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use fabrial_core::ChainFile;
-use fabrial_core::live::{self, Input, Live, Output, Stats};
+use fabrial_core::live::{self, Input, Live, Output, Stats, Switch};
 use fabrial_core::recorder::RecordOptions;
 use pipewire as pw;
 use pw::loop_::Signal;
@@ -56,25 +54,25 @@ pub type Started = Box<dyn FnOnce(&Live, MoveApps) -> Box<dyn Any>>;
 #[derive(Clone)]
 pub struct MoveApps {
     tx: pw::channel::Sender<bool>,
-    on: Arc<AtomicBool>,
+    on: Switch,
 }
 
 impl MoveApps {
     pub fn get(&self) -> bool {
-        self.on.load(Ordering::Relaxed)
+        self.on.get()
     }
 
     /// Off puts back the apps fabrial moved; on moves those reading the
     /// mic it reads.
     pub fn set(&self, on: bool) {
-        self.on.store(on, Ordering::Relaxed);
+        self.on.set(on);
         let _ = self.tx.send(on);
     }
 }
 
 /// The name apps show for the virtual mic. Its node, what `pactl` and
 /// `pw-record --target` use, is this name with `_source` added.
-pub const DEFAULT_NAME: &str = "fabrial";
+pub use fabrial_core::wire::DEFAULT_NAME;
 
 pub struct Options {
     /// The name apps show for the virtual mic. Its node is `<name>_source`,
@@ -90,9 +88,8 @@ pub struct Options {
     pub stats_every: Option<Duration>,
     /// Move apps that record from the mic onto fabrial's mic.
     pub move_apps: bool,
-    /// Where and how calls are recorded (`fabrial_core::recorder`). None:
-    /// never.
-    pub record: Option<RecordOptions>,
+    /// Where and how calls are recorded (`fabrial_core::recorder`).
+    pub record: RecordOptions,
     /// Calls are recorded at the start; it can be switched while it runs.
     pub recording: bool,
     /// For tests: never skip the noise removal, however slow the chain gets.
@@ -150,7 +147,7 @@ pub fn run(opts: Options) -> Result<()> {
         realtime::worker(&context),
         live::Options {
             margin,
-            record: opts.record,
+            record: Some(opts.record),
             recording: opts.recording,
             no_light: opts.no_light,
             slower: opts.slower,
@@ -159,25 +156,21 @@ pub fn run(opts: Options) -> Result<()> {
     let group = format!("fabrial-{}", std::process::id());
     let own: mover::OwnIds = Rc::new(Cell::new((u32::MAX, u32::MAX)));
     // It always watches which apps listen; it moves them only when asked.
-    let mover = Some(Rc::new(mover::Mover::new(
+    let mover = Rc::new(mover::Mover::new(
         &core,
         own.clone(),
         opts.move_apps,
         live.apps(),
-    )?));
+    )?);
     // Moving apps, switched from other threads (the popup's socket).
     let (move_tx, move_rx) = pw::channel::channel::<bool>();
     let _move_rx = move_rx.attach(mainloop.loop_(), {
         let mover = mover.clone();
-        move |on| {
-            if let Some(m) = &mover {
-                m.set_move_apps(on);
-            }
-        }
+        move |on| mover.set_move_apps(on)
     });
     let move_apps = MoveApps {
         tx: move_tx,
-        on: Arc::new(AtomicBool::new(opts.move_apps)),
+        on: Switch::new(opts.move_apps),
     };
     // Dropped when `run` returns, after the streams.
     let _started = opts.started.map(|f| f(&live, move_apps));
@@ -204,9 +197,7 @@ pub fn run(opts: Options) -> Result<()> {
             move |stream, _, old, new| {
                 report_state("mic input", &old, &new, &*fail);
                 own.set((stream.node_id(), own.get().1));
-                if let Some(m) = &mover {
-                    m.poke();
-                }
+                mover.poke();
             }
         })
         .process(|stream, input: &mut Input| {
@@ -246,9 +237,7 @@ pub fn run(opts: Options) -> Result<()> {
             move |stream, _, old, new| {
                 report_state("virtual mic", &old, &new, &*fail);
                 own.set((own.get().0, stream.node_id()));
-                if let Some(m) = &mover {
-                    m.poke();
-                }
+                mover.poke();
             }
         })
         .process(|stream, output: &mut Output| {
@@ -325,10 +314,8 @@ pub fn run(opts: Options) -> Result<()> {
     // Without PipeWire there is nothing to put back, and a round trip would
     // never return.
     if !lost.get() {
-        if let Some(m) = &mover {
-            m.restore();
-            roundtrip(&mainloop, &core);
-        }
+        mover.restore();
+        roundtrip(&mainloop, &core);
         let _ = capture.disconnect();
         let _ = source.disconnect();
     }

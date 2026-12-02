@@ -13,6 +13,10 @@ use crate::levels::{FLOOR_DB, Reading};
 /// nothing (the gate closes); your voice, mostly between -40 and -20 dBFS
 /// on the mic, comes out 14 to 16 dB louder.
 pub const TALKING_DB: f32 = -45.;
+/// The fork is fullest when fabrial sends this (`loudness`).
+pub const LOUDEST_DB: f32 = -10.;
+/// The mic sent nothing for this long: it's gone (the headset is off).
+const MIC_GONE_AFTER: Duration = Duration::from_secs(2);
 /// The room is measured on the mic once you have been quiet this long, so
 /// the end of your voice, as the level falls back, doesn't count.
 const ROOM_AFTER_TALK: Duration = Duration::from_millis(1500);
@@ -28,10 +32,15 @@ pub struct Meter {
     room: Option<f32>,
     last_talk: Option<Instant>,
     last: Option<Instant>,
+    /// The pieces last read (`Reading::pieces`), and when they changed.
+    pieces: Option<u64>,
+    mic_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Status {
+    /// The mic sends sound: fabrial got some lately.
+    pub mic_alive: bool,
     pub talking: bool,
     /// What fabrial sends, in dBFS.
     pub sent: f32,
@@ -52,6 +61,13 @@ impl Meter {
 
     /// Takes in a reading made at `now`.
     pub fn update(&mut self, r: &Reading, now: Instant) -> Status {
+        if self.pieces != Some(r.pieces) {
+            self.pieces = Some(r.pieces);
+            self.mic_at = Some(now);
+        }
+        let mic_alive = self
+            .mic_at
+            .is_some_and(|t| now.duration_since(t) < MIC_GONE_AFTER);
         let sent = r.sent();
         let talking = sent > TALKING_DB;
         if talking {
@@ -74,6 +90,7 @@ impl Meter {
             NOISE_BARS_DB.iter().filter(|&&db| room > db).count() as u8
         });
         Status {
+            mic_alive,
             talking,
             sent,
             room: self.room,
@@ -82,6 +99,20 @@ impl Meter {
             retry_in: r.retry_in,
         }
     }
+}
+
+/// How loud you talk, from 0 at `TALKING_DB` to 1 at `LOUDEST_DB`.
+pub fn loudness(sent: f32) -> f32 {
+    ((sent - TALKING_DB) / (LOUDEST_DB - TALKING_DB)).clamp(0., 1.)
+}
+
+/// How much the fork rings at a `loudness`: its near waves, then its far
+/// ones, each 0 to 1.
+pub fn waves(loudness: f32) -> (f32, f32) {
+    (
+        (loudness * 2.2).min(1.),
+        (loudness * 2.2 - 1.2).clamp(0., 1.),
+    )
 }
 
 #[cfg(test)]
@@ -115,6 +146,19 @@ mod tests {
         assert!(run(&mut m, &mut now, 1., -30., -15.).talking);
         // Room noise the chain lets through, softened, isn't you.
         assert!(!run(&mut m, &mut now, 1., -55., -60.).talking);
+    }
+
+    #[test]
+    fn the_mic_is_gone_when_nothing_comes() {
+        let (mut m, mut now) = (Meter::new(), Instant::now());
+        let mut r = reading(-60., FLOOR_DB);
+        for _ in 0..60 {
+            r.pieces += 1;
+            assert!(m.update(&r, now).mic_alive);
+            now += Duration::from_millis(50);
+        }
+        // Nothing new for over two seconds.
+        assert!(!run(&mut m, &mut now, 2.5, -60., FLOOR_DB).mic_alive);
     }
 
     #[test]

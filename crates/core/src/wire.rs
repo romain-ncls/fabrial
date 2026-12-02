@@ -15,6 +15,8 @@ pub enum Message {
 
 /// What doesn't change while fabrial runs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+// A field one side lacks (one is newer than the other) takes its default.
+#[serde(default)]
 pub struct Hello {
     /// The fabrial's name ("fabrial").
     pub name: String,
@@ -29,6 +31,7 @@ pub struct Hello {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StageInfo {
     /// As in the chain file ("expander").
     pub kind: String,
@@ -40,6 +43,7 @@ pub struct StageInfo {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Update {
     /// The mic sends sound (fabrial got samples lately).
     pub mic_alive: bool,
@@ -47,9 +51,8 @@ pub struct Update {
     pub mic: f32,
     pub stages: Vec<f32>,
     pub talking: bool,
-    /// The room's level while you're quiet, and as 0 to 3 bars.
+    /// The room's level while you're quiet.
     pub room: Option<f32>,
-    pub noise_bars: u8,
     /// The noise removal stepped aside; seconds until it tries again.
     pub light: bool,
     pub retry_in: Option<f32>,
@@ -72,11 +75,21 @@ pub struct Update {
     pub spectrum: Option<Spectrum>,
 }
 
+impl Update {
+    /// What fabrial sends: the last stage's level.
+    pub fn sent(&self) -> f32 {
+        self.stages.last().copied().unwrap_or(self.mic)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Spectrum {
     pub mic: Vec<f32>,
     pub sent: Vec<f32>,
 }
+
+/// A fabrial's name, unless told otherwise (`fabrial run --name`).
+pub const DEFAULT_NAME: &str = "fabrial";
 
 /// The socket of the fabrial named `name`: `$XDG_RUNTIME_DIR/fabrial/<name>.sock`.
 /// None without a runtime directory.

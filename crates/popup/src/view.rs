@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use fabrial_core::meter::{loudness, waves};
 use fabrial_core::wire::{Command, Hello, TabsAt, Update};
 use gpui::{
     AnyElement, App, ClickEvent, Context, FocusHandle, FontWeight, Hsla, IntoElement, KeyDownEvent,
@@ -49,11 +50,6 @@ mod color {
     pub const TRACK: u32 = 0x2A3756;
 }
 
-/// What fabrial sends above this counts as talking (`meter::TALKING_DB`),
-/// and the fork is fullest at `LOUDEST_DB`, as the tray icon.
-const TALKING_DB: f32 = -45.;
-const LOUDEST_DB: f32 = -10.;
-
 /// How often the popup is redrawn: as often as the service sends updates.
 const FRAME: Duration = Duration::from_millis(33);
 
@@ -72,15 +68,16 @@ pub struct Popup {
     open_stage: Option<usize>,
     /// The spectrum as drawn: it follows what comes in smoothly.
     shown: (Vec<f32>, Vec<f32>),
-    /// Switches just flipped, and when (`Switch`).
-    pending: [Option<(bool, Instant)>; 2],
+    /// The switches, as just flipped.
+    recording: Pending<bool>,
+    move_apps: Pending<bool>,
     /// The popup sits by a panel below it: `TabsAt::Auto` puts the tabs at
     /// its bottom.
     by_bottom: bool,
-    /// Where the tabs go: as saved when it opened, as just chosen (until
-    /// the service says so too), else as the service says.
+    /// Where the tabs go: as just chosen, else as the service says, else
+    /// as saved when it opened.
+    tabs: Pending<TabsAt>,
     tabs_saved: TabsAt,
-    tabs_pending: Option<(TabsAt, Instant)>,
     start: Instant,
     close_after: Option<Duration>,
     focus: FocusHandle,
@@ -114,10 +111,11 @@ impl Popup {
             details: start.details,
             open_stage: start.details.then_some(1),
             shown: (Vec::new(), Vec::new()),
-            pending: [None; 2],
+            recording: Pending::default(),
+            move_apps: Pending::default(),
             by_bottom,
+            tabs: Pending::default(),
             tabs_saved: start.tabs,
-            tabs_pending: None,
             start: Instant::now(),
             close_after,
             focus,
@@ -211,19 +209,14 @@ fn fork_look(feed: &Feed) -> (u32, f32, u32, f32, f32) {
     let Some(u) = feed.update.as_ref().filter(|_| feed.connected) else {
         return (color::GREY, 0., color::GREY, 0., 0.);
     };
-    let sent = u.stages.last().copied().unwrap_or(u.mic);
-    match (u.apps.is_empty(), u.talking) {
+    // Grey without a mic, as the tray icon.
+    match (u.apps.is_empty() || !u.mic_alive, u.talking) {
         (true, _) => (color::GREY, 0., color::GREY, 0., 0.),
         (false, false) => (color::BLUE, 0.16, color::IN_CALL, 0., 0.),
         (false, true) => {
-            let lvl = ((sent - TALKING_DB) / (LOUDEST_DB - TALKING_DB)).clamp(0., 1.);
-            (
-                color::SENT,
-                0.2 + 0.8 * lvl,
-                color::LIGHT_BLUE,
-                (lvl * 2.2).min(1.),
-                (lvl * 2.2 - 1.2).clamp(0., 1.),
-            )
+            let lvl = loudness(u.sent());
+            let (near, far) = waves(lvl);
+            (color::SENT, 0.2 + 0.8 * lvl, color::LIGHT_BLUE, near, far)
         }
     }
 }
@@ -358,15 +351,11 @@ impl Popup {
     /// Where the tabs go: as just chosen, until the service says so too (or
     /// a moment passes); else as the service says; else as saved.
     fn tabs_at(&self, u: Option<&Update>) -> TabsAt {
-        match (self.tabs_pending, u) {
-            (Some((at, since)), _) if since.elapsed() < PENDING_FOR => at,
-            (_, Some(u)) => u.tabs,
-            _ => self.tabs_saved,
-        }
+        self.tabs.shown(u.map_or(self.tabs_saved, |u| u.tabs))
     }
 
     fn live(&self, h: &Hello, u: &Update, cx: &mut Context<Self>) -> AnyElement {
-        let sent = u.stages.last().copied().unwrap_or(u.mic);
+        let sent = u.sent();
         let (word, word_color, dot) = match (u.mic_alive, u.talking) {
             (false, _) => ("No sound from the mic", color::AMBER_TEXT, color::AMBER),
             (true, true) => ("Speaking", 0xCFE6FF, color::BLUE),
@@ -490,12 +479,11 @@ impl Popup {
         };
         // Where a frequency sits across the chart: the bands are log-spaced
         // and drawn at even steps.
-        let n = h.bands.len().max(2) as f32;
         let (lo, hi) = (
             h.bands.first().copied().unwrap_or(60.),
             h.bands.last().copied().unwrap_or(8000.),
         );
-        let at = move |f: f32| ((f / lo).ln() / (hi / lo).ln()).clamp(0., 1.) * (n - 1.) / (n - 1.);
+        let at = move |f: f32| ((f / lo).ln() / (hi / lo).ln()).clamp(0., 1.);
         div()
             .mx(px(16.))
             .mt(px(12.))
@@ -707,8 +695,8 @@ impl Popup {
             .map_or(String::new(), |s| format!(" · {} s", s.ceil()));
         let change = output - input;
         let metric = match s.kind.as_str() {
-            "deepfilternet3" if aside => "CPU now low".to_string(),
-            "deepfilternet3" => format!("CPU {:.0}%", u.cpu * 100.),
+            _ if aside => "CPU now low".to_string(),
+            _ if s.heavy => format!("CPU {:.0}%", u.cpu * 100.),
             "expander" if change < -3. => format!("Closed, {}", db(change)),
             "expander" => "Open".to_string(),
             _ => format!("{} change", signed_db(change)),
@@ -880,12 +868,7 @@ fn glow(color: Hsla, radius: f32) -> gpui::BoxShadow {
 }
 
 fn listening(u: &Update) -> impl IntoElement {
-    let sent = u.stages.last().copied().unwrap_or(u.mic);
-    let lvl = if u.talking {
-        ((sent - TALKING_DB) / (LOUDEST_DB - TALKING_DB)).clamp(0., 1.)
-    } else {
-        0.
-    };
+    let lvl = if u.talking { loudness(u.sent()) } else { 0. };
     div()
         .mx(px(16.))
         .mt(px(14.))
@@ -1001,29 +984,23 @@ impl Popup {
                 .border_color(rgba(color::LINE))
                 .overflow_hidden()
         };
-        let recording = self.shown_switch(Switch::Recording, u.recording);
-        let move_apps = self.shown_switch(Switch::MoveApps, u.move_apps);
-        let flip_recording = cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.flip(Switch::Recording, !recording);
-            cx.notify();
-        });
-        let flip_move_apps = cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.flip(Switch::MoveApps, !move_apps);
-            cx.notify();
-        });
+        let send = |command: Command| {
+            cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                this.send(command.clone());
+                cx.notify();
+            })
+        };
+        let recording = self.recording.shown(u.recording);
+        let move_apps = self.move_apps.shown(u.move_apps);
+        let flip_recording = send(Command::SetRecording { on: !recording });
+        let flip_move_apps = send(Command::SetMoveApps { on: !move_apps });
         let tabs_at = self.tabs_at(Some(u));
-        let mut choices = Vec::with_capacity(3);
-        for (id, label, at) in [
+        let choices = [
             ("tabs-top", "Top", TabsAt::Top),
             ("tabs-bottom", "Bottom", TabsAt::Bottom),
             ("tabs-auto", "Auto", TabsAt::Auto),
-        ] {
-            let pick = cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.set_tabs(at);
-                cx.notify();
-            });
-            choices.push(choice(id, label, tabs_at == at, pick));
-        }
+        ]
+        .map(|(id, label, at)| choice(id, label, tabs_at == at, send(Command::SetTabs { at })));
         let dir = h.record_dir.clone();
         div()
             .mx(px(16.))
@@ -1145,54 +1122,52 @@ impl Popup {
             .into_any_element()
     }
 
-    /// A switch as shown: as just flipped, until the service says so too
-    /// (or a moment passes), else as the service says.
-    fn shown_switch(&self, which: Switch, from_service: bool) -> bool {
-        match self.pending[which as usize] {
-            Some((on, at)) if at.elapsed() < PENDING_FOR => on,
+    /// Sends a change to the service, and shows it until the service does.
+    fn send(&mut self, command: Command) {
+        let sent = crate::feed::send(&self.feed, &command);
+        match command {
+            Command::SetRecording { on } => self.recording.sent(on, sent),
+            Command::SetMoveApps { on } => self.move_apps.sent(on, sent),
+            Command::SetTabs { at } => self.tabs.sent(at, sent),
+        }
+    }
+
+    /// Forgets a change once the service shows it.
+    fn settle(&mut self, u: &Update) {
+        self.recording.settle(u.recording);
+        self.move_apps.settle(u.move_apps);
+        self.tabs.settle(u.tabs);
+    }
+}
+
+/// A change waits this long for the service to show it.
+const PENDING_FOR: Duration = Duration::from_secs(2);
+
+/// A value just changed here, and when: shown as such until the service
+/// shows it too, or `PENDING_FOR` passes.
+#[derive(Clone, Copy, Default)]
+struct Pending<T>(Option<(T, Instant)>);
+
+impl<T: Copy + PartialEq> Pending<T> {
+    /// What to show, given what the service says.
+    fn shown(&self, from_service: T) -> T {
+        match self.0 {
+            Some((v, at)) if at.elapsed() < PENDING_FOR => v,
             _ => from_service,
         }
     }
 
-    fn set_tabs(&mut self, at: TabsAt) {
-        self.tabs_pending =
-            crate::feed::send(&self.feed, &Command::SetTabs { at }).then(|| (at, Instant::now()));
+    /// `v` was sent to the service, if `sent`.
+    fn sent(&mut self, v: T, sent: bool) {
+        self.0 = sent.then(|| (v, Instant::now()));
     }
 
-    fn flip(&mut self, which: Switch, on: bool) {
-        let command = match which {
-            Switch::Recording => Command::SetRecording { on },
-            Switch::MoveApps => Command::SetMoveApps { on },
-        };
-        self.pending[which as usize] =
-            crate::feed::send(&self.feed, &command).then(|| (on, Instant::now()));
-    }
-
-    /// Forgets a flip once the service shows it.
-    fn settle(&mut self, u: &Update) {
-        for (which, now) in [
-            (Switch::Recording, u.recording),
-            (Switch::MoveApps, u.move_apps),
-        ] {
-            if self.pending[which as usize].is_some_and(|(on, _)| on == now) {
-                self.pending[which as usize] = None;
-            }
-        }
-        if self.tabs_pending.is_some_and(|(at, _)| at == u.tabs) {
-            self.tabs_pending = None;
+    fn settle(&mut self, from_service: T) {
+        if self.0.is_some_and(|(v, _)| v == from_service) {
+            self.0 = None;
         }
     }
 }
-
-/// The switches the settings have.
-#[derive(Clone, Copy)]
-enum Switch {
-    Recording = 0,
-    MoveApps = 1,
-}
-
-/// A flip waits this long for the service to show it.
-const PENDING_FOR: Duration = Duration::from_secs(2);
 
 /// One choice of a small segmented control, as the tabs are drawn.
 fn choice(

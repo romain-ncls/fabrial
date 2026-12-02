@@ -21,11 +21,7 @@ pub struct Settings {
 
 /// The settings file of the fabrial named `name`.
 pub fn path(name: &str) -> Option<PathBuf> {
-    let config = match std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
-        // The spec ignores a relative path.
-        Some(d) if d.is_absolute() => d,
-        _ => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
-    };
+    let config = fabrial_core::xdg_home("XDG_CONFIG_HOME", ".config")?;
     Some(config.join("fabrial").join(format!("{name}.toml")))
 }
 

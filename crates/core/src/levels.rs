@@ -97,8 +97,11 @@ impl Levels {
         let light = self.light.load(Relaxed);
         let retry_in = match (light, self.retry_ms.load(Relaxed)) {
             (true, ms) if ms > 0 => {
+                // Past (the chain stopped running, the mic muted): no
+                // countdown stuck at 0.
                 let at = self.start + Duration::from_millis(ms - 1);
-                Some(at.saturating_duration_since(Instant::now()))
+                at.checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
             }
             _ => None,
         };
@@ -113,7 +116,7 @@ impl Levels {
 }
 
 /// Mean square to dBFS (a full-scale square wave is 0 dBFS).
-fn power_db(p: f32) -> f32 {
+pub(crate) fn power_db(p: f32) -> f32 {
     if p > 0. {
         (10. * p.log10()).max(FLOOR_DB)
     } else {

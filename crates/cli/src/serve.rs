@@ -9,6 +9,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -24,15 +25,13 @@ use fabrial_core::spectrum::{self, Analyzer};
 use fabrial_core::wire::{self, Command, Hello, Message, Spectrum, TabsAt, Update};
 use fabrial_pipewire::MoveApps;
 
-use crate::settings::{self, Settings};
+use crate::settings;
 
 /// The spectrum's bands.
-pub const BANDS: usize = 48;
+const BANDS: usize = 48;
 const EVERY: Duration = Duration::from_millis(33);
 /// A popup that can't take an update this fast is dropped.
 const WRITE_TIMEOUT: Duration = Duration::from_millis(200);
-/// The mic sent nothing for this long: it's gone.
-const MIC_GONE_AFTER: Duration = Duration::from_secs(2);
 
 type Clients = Arc<Mutex<Vec<UnixStream>>>;
 
@@ -68,29 +67,44 @@ impl Controls {
         self.tabs.lock().map(|t| *t).unwrap_or_default()
     }
 
+    /// Applies a change and saves it, and only it: the other settings
+    /// keep following the flags until they're changed too.
     fn apply(&self, command: Command) {
+        // One change at a time: each reads the file and writes it back.
+        let Ok(mut tabs) = self.tabs.lock() else {
+            return;
+        };
+        let mut saved = settings::load(&self.name);
         match command {
-            Command::SetRecording { on } => self.recording.set(on),
-            Command::SetMoveApps { on } => self.move_apps.set(on),
+            Command::SetRecording { on } => {
+                self.recording.set(on);
+                saved.record = Some(on);
+            }
+            Command::SetMoveApps { on } => {
+                self.move_apps.set(on);
+                saved.move_apps = Some(on);
+            }
             Command::SetTabs { at } => {
-                if let Ok(mut tabs) = self.tabs.lock() {
-                    *tabs = at;
-                }
+                *tabs = at;
+                saved.tabs = Some(at);
             }
         }
-        let saved = Settings {
-            record: Some(self.recording.get()),
-            move_apps: Some(self.move_apps.get()),
-            tabs: Some(self.tabs()),
-        };
         if let Err(e) = settings::save(&self.name, &saved) {
             eprintln!("fabrial: the switches won't last past a restart: {e:#}");
         }
     }
 }
 
-/// Opens the socket of the fabrial named `hello.name`.
-pub fn start(hello: Hello, probe: Probe, tap: Option<Tap>, controls: Controls) -> Result<Server> {
+/// Opens the socket of the fabrial named `hello.name`; it fills in
+/// `hello.bands`.
+pub fn start(
+    mut hello: Hello,
+    probe: Probe,
+    tap: Option<Tap>,
+    controls: Controls,
+) -> Result<Server> {
+    let analyzer = Analyzer::new(probe.rate, BANDS);
+    hello.bands = analyzer.centres().to_vec();
     let path = wire::socket_path(&hello.name).context("no XDG_RUNTIME_DIR for the socket")?;
     let dir = path.parent().expect("a file in a folder");
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -115,7 +129,7 @@ pub fn start(hello: Hello, probe: Probe, tap: Option<Tap>, controls: Controls) -
         .name("fabrial-status".into())
         .spawn({
             let (stop, clients) = (stop.clone(), clients.clone());
-            move || send(probe, tap, &controls, &clients, &stop)
+            move || send(probe, tap, analyzer, &controls, &clients, &stop)
         })?;
     Ok(Server {
         path,
@@ -179,15 +193,14 @@ fn accept(
 fn send(
     probe: Probe,
     mut tap: Option<Tap>,
+    mut analyzer: Analyzer,
     controls: &Controls,
     clients: &Clients,
     stop: &AtomicBool,
 ) {
     let mut meter = Meter::new();
-    let mut analyzer = Analyzer::new(probe.rate, BANDS);
     let mut mic = VecDeque::with_capacity(spectrum::SIZE);
     let mut sent = VecDeque::with_capacity(spectrum::SIZE);
-    let (mut captured, mut mic_at) = (probe.captured(), Instant::now());
     let (mut busy, mut busy_at, mut cpu) = (probe.busy(), Instant::now(), 0.);
     while !stop.load(Relaxed) {
         thread::sleep(EVERY);
@@ -195,10 +208,6 @@ fn send(
         // The meter follows the room even while nobody looks.
         let levels = probe.levels();
         let status = meter.update(&levels, now);
-        if probe.captured() != captured {
-            captured = probe.captured();
-            mic_at = now;
-        }
         if now.duration_since(busy_at) >= Duration::from_secs(1) {
             let b = probe.busy();
             cpu = (b - busy).as_secs_f32() / now.duration_since(busy_at).as_secs_f32();
@@ -219,6 +228,9 @@ fn send(
             });
         }
         if !watched {
+            // The next popup starts from what it hears, not from the last.
+            mic.clear();
+            sent.clear();
             continue;
         }
         let spectrum = fresh.then(|| Spectrum {
@@ -226,12 +238,12 @@ fn send(
             sent: analyzer.levels(sent.make_contiguous()),
         });
         let update = line(&Message::Update(Update {
-            mic_alive: now.duration_since(mic_at) < MIC_GONE_AFTER,
+            mic_alive: status.mic_alive,
             mic: levels.mic,
             stages: levels.stages,
-            talking: status.talking,
+            // The levels stop where they were when the mic goes.
+            talking: status.talking && status.mic_alive,
             room: status.room,
-            noise_bars: status.noise_bars,
             light: status.light,
             retry_in: status.retry_in.map(|d| d.as_secs_f32()),
             apps: probe.apps(),
@@ -244,7 +256,15 @@ fn send(
             spectrum,
         }));
         if let Ok(mut c) = clients.lock() {
-            c.retain_mut(|s| s.write_all(&update).is_ok());
+            c.retain_mut(|s| {
+                let ok = s.write_all(&update).is_ok();
+                if !ok {
+                    // Closed for its commands' thread too, so the popup
+                    // sees it and connects again.
+                    let _ = s.shutdown(Shutdown::Both);
+                }
+                ok
+            });
         }
     }
 }

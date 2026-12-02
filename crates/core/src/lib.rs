@@ -31,3 +31,12 @@ pub fn db_to_gain(db: f32) -> f32 {
 pub fn gain_to_db(gain: f32) -> f32 {
     20. * gain.log10()
 }
+
+/// An XDG base folder: `$var` when it's an absolute path (the spec ignores
+/// a relative one), else `$HOME/<fallback>`; None without either.
+pub fn xdg_home(var: &str, fallback: &str) -> Option<std::path::PathBuf> {
+    match std::env::var_os(var).map(std::path::PathBuf::from) {
+        Some(d) if d.is_absolute() => Some(d),
+        _ => Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(fallback)),
+    }
+}

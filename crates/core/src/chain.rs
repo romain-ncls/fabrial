@@ -68,6 +68,12 @@ impl StageSpec {
         }
     }
 
+    /// The stage that steps aside when the laptop is too slow
+    /// (`Stage::heavy`).
+    pub fn heavy(&self) -> bool {
+        matches!(self, StageSpec::Deepfilternet3(_))
+    }
+
     /// What a person reads about the stage: a name, and its settings in
     /// words ("Gate", "Lowers what stays under −45 dB, at 2:1").
     pub fn summary(&self) -> (String, String) {

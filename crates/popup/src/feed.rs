@@ -13,7 +13,8 @@ use fabrial_core::wire::{self, Command, Hello, Message, Spectrum, Update};
 #[derive(Default, Clone)]
 pub struct Feed {
     pub connected: bool,
-    pub hello: Option<Hello>,
+    /// Shared: the view copies the feed each frame.
+    pub hello: Option<Arc<Hello>>,
     pub update: Option<Update>,
     /// The last spectrum that came: updates without one keep it.
     pub spectrum: Option<Spectrum>,
@@ -63,7 +64,7 @@ fn read(stream: UnixStream, feed: &Shared) {
         };
         f.connected = true;
         match message {
-            Message::Hello(h) => f.hello = Some(h),
+            Message::Hello(h) => f.hello = Some(Arc::new(h)),
             Message::Update(mut u) => {
                 if let Some(s) = u.spectrum.take() {
                     f.spectrum = Some(s);

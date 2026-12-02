@@ -41,7 +41,7 @@ use chrono::Local;
 use rtrb::Consumer;
 
 use crate::flac::FlacWriter;
-use crate::live::Switch;
+use crate::live::{Apps, Switch};
 
 /// Output above this (dBFS over 10 ms) is kept: someone hears it.
 const KEEP_DB: f32 = -70.;
@@ -70,14 +70,14 @@ pub struct RecordOptions {
 }
 
 /// What ties the recorder to the chain's thread.
-pub(crate) struct Link<L> {
+pub(crate) struct Link {
     /// (mic, output) samples in the order the chain processed them, the
     /// output the chain's delay late.
     pub pairs: Consumer<[f32; 2]>,
     /// Whether calls are recorded at all.
     pub recording: Switch,
-    /// Whether an app is linked to fabrial's mic.
-    pub listening: L,
+    /// The apps linked to fabrial's mic.
+    pub apps: Apps,
     /// Pairs the chain's thread couldn't hand over.
     pub lost: Arc<AtomicU64>,
     pub stop: Arc<AtomicBool>,
@@ -88,12 +88,12 @@ pub(crate) fn spawn(
     opts: RecordOptions,
     rate: u32,
     latency: usize,
-    link: Link<impl Fn() -> bool + Send + 'static>,
+    link: Link,
 ) -> Result<JoinHandle<()>> {
     let Link {
         mut pairs,
         recording,
-        listening,
+        apps,
         lost,
         stop,
     } = link;
@@ -111,17 +111,20 @@ pub(crate) fn spawn(
                 let on = recording.get();
                 if on != was_on {
                     match on {
-                        true => match fs::create_dir_all(&dir) {
-                            Ok(()) => eprintln!(
-                                "fabrial: recording calls into {} (up to {:.1} GB)",
-                                dir.display(),
-                                max_bytes as f64 / 1e9
-                            ),
-                            Err(e) => eprintln!(
-                                "fabrial: can't create the recordings folder {}: {e}",
-                                dir.display()
-                            ),
-                        },
+                        true => {
+                            rec.resume();
+                            match fs::create_dir_all(&dir) {
+                                Ok(()) => eprintln!(
+                                    "fabrial: recording calls into {} (up to {:.1} GB)",
+                                    dir.display(),
+                                    max_bytes as f64 / 1e9
+                                ),
+                                Err(e) => eprintln!(
+                                    "fabrial: can't create the recordings folder {}: {e}",
+                                    dir.display()
+                                ),
+                            }
+                        }
                         false => {
                             rec.end_call(lost.swap(0, Relaxed));
                             active_at = None;
@@ -133,7 +136,7 @@ pub(crate) fn spawn(
                 // The pairs first, then whether an app listens: samples
                 // that arrived just before it was linked count as in the call.
                 let n = pairs.slots();
-                if on && listening() {
+                if on && !apps.is_empty() {
                     active_at = Some(Instant::now());
                 }
                 let active = active_at.is_some_and(|t| t.elapsed() < ACTIVE_FOR);
@@ -153,7 +156,8 @@ pub(crate) fn spawn(
                 if stopping {
                     break;
                 }
-                thread::sleep(Duration::from_millis(20));
+                // Switched off, nothing comes: it only watches the switch.
+                thread::sleep(Duration::from_millis(if on { 20 } else { 250 }));
             }
         })
         .context("starting the recorder's thread")
@@ -220,6 +224,13 @@ impl Recorder {
             last_noise: None,
             broken: false,
         }
+    }
+
+    /// Switched back on: after a write error it tries again, and the mic
+    /// it held back for the chain's delay is from before, so it goes.
+    fn resume(&mut self) {
+        self.broken = false;
+        self.delay.iter_mut().for_each(|s| *s = 0.);
     }
 
     fn sample(&mut self, mic: f32, out: f32, active: bool) {

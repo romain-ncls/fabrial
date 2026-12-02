@@ -199,18 +199,24 @@ fn watch_stream(
                     return;
                 };
                 let set = |key| props.get(key).is_some_and(|v| v == "true" || v == "1");
-                let movable = !set("node.dont-move") && !set("stream.monitor");
-                // The full properties name the process: its app's name.
-                let app = crate::apps::name(
-                    props.get("application.name"),
-                    props.get("application.process.binary"),
-                );
+                let monitor = set("stream.monitor");
+                let movable = !set("node.dont-move") && !monitor;
+                // The full properties name the process: its app's name. Level
+                // meters are never shown, so not looked up.
+                let app = (!monitor).then(|| {
+                    crate::apps::name(
+                        props.get("application.name"),
+                        props.get("application.process.binary"),
+                    )
+                });
                 if let Some(state) = Weak::upgrade(&state) {
                     let mut st = state.borrow_mut();
                     if let Some(s) = st.streams.get_mut(&id) {
                         s.movable = Some(movable);
-                        s.monitor = set("stream.monitor");
-                        s.app = app;
+                        s.monitor = monitor;
+                        if let Some(app) = app {
+                            s.app = app;
+                        }
                     }
                     st.consider_all();
                 }
@@ -249,6 +255,8 @@ impl State {
         self.links.remove(&id);
         self.streams.remove(&id);
         self.moved.remove(&id);
+        // An app that stops listening: the recorder ends its call.
+        self.consider_all();
     }
 
     /// The mic fabrial reads: whatever its input is linked from.
@@ -260,13 +268,18 @@ impl State {
             .map(|&(o, _)| o)
     }
 
-    /// Publishes the apps reading fabrial's mic, when they change.
+    /// Publishes the apps reading fabrial's mic, when they change. A stream
+    /// counts once its full properties say it's no level meter.
     fn publish_listening(&mut self) {
         let source = self.own.get().1;
         let mut apps: Vec<String> = self
             .streams
             .iter()
-            .filter(|(id, s)| !s.monitor && self.links.values().any(|&l| l == (source, **id)))
+            .filter(|(id, s)| {
+                s.movable.is_some()
+                    && !s.monitor
+                    && self.links.values().any(|&l| l == (source, **id))
+            })
             .map(|(_, s)| s.app.clone())
             .collect();
         apps.sort();

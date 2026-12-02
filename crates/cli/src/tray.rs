@@ -18,26 +18,27 @@ pub fn start(name: &str, probe: Probe) -> Result<fabrial_tray::Tray> {
         if open.swap(true, SeqCst) {
             return;
         }
-        match popup(&who, x, y) {
-            Ok(mut child) => {
-                let open = open.clone();
-                std::thread::spawn(move || {
+        // On a thread of its own, which waits for it: the tray's D-Bus
+        // calls go on meanwhile.
+        let (open, who) = (open.clone(), who.clone());
+        std::thread::spawn(move || {
+            match popup(&who, x, y) {
+                Ok(mut child) => {
                     let _ = child.wait();
-                    open.store(false, SeqCst);
-                });
+                }
+                Err(e) => eprintln!("fabrial: can't open the popup: {e:#}"),
             }
-            Err(e) => {
-                eprintln!("fabrial: can't open the popup: {e:#}");
-                open.store(false, SeqCst);
-            }
-        }
+            open.store(false, SeqCst);
+        });
     });
     fabrial_tray::spawn(name, probe, on_click)
 }
 
 fn popup(name: &str, x: i32, y: i32) -> Result<Child> {
     let mut cmd = Command::new(this_binary()?);
-    cmd.args(["popup", "--name", name, "--at", &format!("{x},{y}")])
+    // `--at=`: a screen left of the first one gives a negative X, which
+    // would read as a flag.
+    cmd.args(["popup", "--name", name, &format!("--at={x},{y}")])
         .envs(session_env())
         .stdin(Stdio::null());
     cmd.spawn().context("starting `fabrial popup`")
@@ -71,7 +72,11 @@ fn session_env() -> Vec<(String, String)> {
         .filter(|(k, _)| {
             matches!(
                 *k,
-                "WAYLAND_DISPLAY" | "DISPLAY" | "XDG_CURRENT_DESKTOP" | "XDG_SESSION_TYPE"
+                "WAYLAND_DISPLAY"
+                    | "DISPLAY"
+                    | "XAUTHORITY"
+                    | "XDG_CURRENT_DESKTOP"
+                    | "XDG_SESSION_TYPE"
             )
         })
         .map(|(k, v)| (k.to_string(), v.to_string()))
