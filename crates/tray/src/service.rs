@@ -25,7 +25,7 @@ const AT_MOST_EVERY: Duration = Duration::from_millis(100);
 /// The mic sent nothing for this long: it's gone (the headset is off).
 const MIC_GONE_AFTER: Duration = Duration::from_secs(2);
 /// The pictures the panel gets, in pixels; it scales the closest.
-const SIZES: [u32; 3] = [22, 32, 48];
+const SIZES: [u32; 5] = [16, 20, 24, 32, 48];
 /// The talking steps go from `TALKING_DB` up to this.
 const LOUDEST_DB: f32 = -10.;
 

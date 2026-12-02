@@ -62,8 +62,25 @@ const BAR_OFF: &str = "#34466E";
 /// The faint dark edge under light strokes, for light panels.
 const EDGE: &str = "#0C162C";
 
+/// Up to this size, the icon is drawn for small sizes (`small_svg`).
+pub const SMALL_UP_TO: u32 = 20;
+
+/// The fork for small sizes, on a 16-pixel grid: a solid silhouette, its
+/// prongs 2 px wide with a 2 px gap between them, on whole pixels. Drawn
+/// as the larger icon, the gap closes and the outline blurs into the fill.
+const SMALL_FORK: &str = "M5 9V2A1 1 0 0 1 7 2V9A1 1 0 0 0 9 9V2A1 1 0 0 1 11 2V9\
+    A3 3 0 0 1 9 11.83V14.5A1 1 0 0 1 7 14.5V11.83A3 3 0 0 1 5 9Z";
+const SMALL_NEAR: &str = "M3.2 3.2Q2 5.5 3.2 7.8M12.8 3.2Q14 5.5 12.8 7.8";
+const SMALL_FAR: &str = "M1.2 2.2Q-0.2 5.5 1.2 8.8M14.8 2.2Q16.2 5.5 14.8 8.8";
+/// Talking, from the quietest step to the loudest: blue to nearly white.
+const SMALL_QUIET: (u8, u8, u8) = (0x6E, 0xA8, 0xFF);
+const SMALL_LOUD: (u8, u8, u8) = (0xD2, 0xE9, 0xFF);
+
 /// The icon as SVG, `size` pixels square.
 pub fn svg(look: &Look, size: u32) -> String {
+    if size <= SMALL_UP_TO {
+        return small_svg(look, size);
+    }
     // Lines stay about 1.6 px wide at panel sizes, finer on larger icons.
     let w = if size <= 24 { 1.6 } else { 1.35 };
     let mut s = format!(
@@ -148,6 +165,81 @@ pub fn svg(look: &Look, size: u32) -> String {
     if look.aside {
         s.push_str(&format!(
             r#"<circle cx="20.6" cy="3.4" r="3.2" fill="{AMBER}" stroke="{BADGE}" stroke-width="1.2"/>"#
+        ));
+    }
+    s.push_str("</svg>");
+    s
+}
+
+/// The icon for small sizes (a 16 px panel's), on a 16-unit grid: a solid
+/// fork, talking shown by its colour (lighter as it gets louder) and its
+/// waves; the noise as bare bars in a corner; the amber dot.
+fn small_svg(look: &Look, size: u32) -> String {
+    let mut s = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 16 16">"#
+    );
+    let path = |s: &mut String, d: &str, attrs: String| {
+        s.push_str(&format!(r#"<path d="{d}" {attrs}/>"#));
+    };
+    let hex = |(r, g, b): (u8, u8, u8)| format!("#{r:02X}{g:02X}{b:02X}");
+    match look.state {
+        State::NoMic | State::Ready => {
+            path(&mut s, SMALL_FORK, format!(r#"fill="{GREY}""#));
+            if look.state == State::NoMic {
+                path(
+                    &mut s,
+                    "M2 2 14 14",
+                    format!(r#"stroke="{GREY}" stroke-width="1.5" stroke-linecap="round""#),
+                );
+            }
+        }
+        State::InCall => path(&mut s, SMALL_FORK, format!(r#"fill="{BLUE}""#)),
+        State::Talking(level) => {
+            let k = f32::from(level.clamp(1, LEVELS) - 1) / f32::from(LEVELS - 1);
+            let mix =
+                |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * k).round() as u8;
+            let (q, l) = (SMALL_QUIET, SMALL_LOUD);
+            let color = hex((mix(q.0, l.0), mix(q.1, l.1), mix(q.2, l.2)));
+            // A faint dark edge, for light panels.
+            path(
+                &mut s,
+                SMALL_FORK,
+                format!(r#"fill="none" stroke="{EDGE}" stroke-opacity="0.8" stroke-width="1.5""#),
+            );
+            path(&mut s, SMALL_FORK, format!(r#"fill="{color}""#));
+            let level = f32::from(level.clamp(1, LEVELS)) / f32::from(LEVELS);
+            let near = (level * 2.2).min(1.);
+            let far = (level * 2.2 - 1.2).clamp(0., 1.);
+            for (d, opacity) in [(SMALL_NEAR, near), (SMALL_FAR, far)] {
+                if opacity > 0. {
+                    path(
+                        &mut s,
+                        d,
+                        format!(
+                            r#"fill="none" stroke="{color}" stroke-opacity="{opacity}" stroke-width="1.1" stroke-linecap="round""#
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    if look.noise > 0 {
+        for (i, h) in [2., 3.5, 5.].into_iter().enumerate() {
+            let fill = if (i as u8) < look.noise {
+                BRIGHT
+            } else {
+                BAR_OFF
+            };
+            s.push_str(&format!(
+                r#"<rect x="{}" y="{}" width="1.1" height="{h}" rx="0.3" fill="{fill}"/>"#,
+                12.2 + 1.5 * i as f32,
+                15.5 - h
+            ));
+        }
+    }
+    if look.aside {
+        s.push_str(&format!(
+            r#"<circle cx="13.5" cy="2.5" r="2.2" fill="{AMBER}"/>"#
         ));
     }
     s.push_str("</svg>");
@@ -259,5 +351,24 @@ mod tests {
         assert_eq!(at(36, 32), [255, 0x7D, 0xB4, 0xFF]);
         // A corner, outside everything.
         assert_eq!(at(0, 95)[0], 0);
+    }
+
+    /// At 16 px the prongs sit on whole pixels, with the gap between them
+    /// open: drawn as the larger icon, it closed.
+    #[test]
+    fn the_small_fork_keeps_its_gap() {
+        let look = Look {
+            state: State::Ready,
+            noise: 0,
+            aside: false,
+        };
+        let p = pixmap(&look, 16).unwrap();
+        let alpha = |x: u32, y: u32| p.pixel(x, y).unwrap().alpha();
+        for y in 3..8 {
+            assert_eq!(alpha(5, y), 255, "left prong at {y}");
+            assert_eq!(alpha(10, y), 255, "right prong at {y}");
+            assert_eq!(alpha(7, y), 0, "gap at {y}");
+            assert_eq!(alpha(8, y), 0, "gap at {y}");
+        }
     }
 }
