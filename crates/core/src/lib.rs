@@ -15,7 +15,9 @@ pub mod live;
 pub mod meter;
 pub mod recorder;
 pub mod resample;
+pub mod spectrum;
 pub mod stage;
+pub mod wire;
 
 pub use chain::{Chain, ChainFile};
 pub use stage::Stage;

@@ -1723,6 +1723,7 @@ dependencies = [
  "fabrial-popup",
  "fabrial-tray",
  "hound",
+ "serde_json",
 ]
 
 [[package]]
@@ -1756,8 +1757,10 @@ name = "fabrial-popup"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "fabrial-core",
  "gpui-pre",
  "gpui-pre-platform",
+ "serde_json",
 ]
 
 [[package]]

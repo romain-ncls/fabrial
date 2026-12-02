@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use fabrial_core::ChainFile;
-use fabrial_core::live::{self, Input, Live, Output, Probe, Stats};
+use fabrial_core::live::{self, Input, Live, Output, Stats};
 use fabrial_core::recorder::RecordOptions;
 use pipewire as pw;
 use pw::loop_::Signal;
@@ -46,7 +46,7 @@ mod mover;
 mod realtime;
 
 /// What `Options::started` runs.
-pub type Started = Box<dyn FnOnce(Probe) -> Box<dyn Any>>;
+pub type Started = Box<dyn FnOnce(&Live) -> Box<dyn Any>>;
 
 /// The name apps show for the virtual mic. Its node, what `pactl` and
 /// `pw-record --target` use, is this name with `_source` added.
@@ -129,7 +129,7 @@ pub fn run(opts: Options) -> Result<()> {
         },
     )?;
     // Dropped when `run` returns, after the streams.
-    let _started = opts.started.map(|f| f(live.probe()));
+    let _started = opts.started.map(|f| f(&live));
     let group = format!("fabrial-{}", std::process::id());
     let own: mover::OwnIds = Rc::new(Cell::new((u32::MAX, u32::MAX)));
     // It always watches which apps listen; it moves them only when asked.

@@ -68,6 +68,67 @@ impl StageSpec {
         }
     }
 
+    /// What a person reads about the stage: a name, and its settings in
+    /// words ("Gate", "Lowers what stays under −45 dB, at 2:1").
+    pub fn summary(&self) -> (String, String) {
+        use crate::eq::BandType;
+        let db = |v: f32| {
+            let v = (v * 10.).round() / 10.;
+            match v {
+                v if v > 0. => format!("+{v} dB"),
+                v if v < 0. => format!("−{} dB", -v),
+                _ => "0 dB".into(),
+            }
+        };
+        let hz = |f: f32| match f {
+            f if f >= 1000. => format!("{} kHz", (f / 100.).round() / 10.),
+            f => format!("{} Hz", f.round()),
+        };
+        match self {
+            StageSpec::Equalizer(p) => match p.bands.as_slice() {
+                [b] if b.kind == BandType::HiPass => {
+                    ("Hi-pass".into(), format!("Cuts below {}.", hz(b.frequency)))
+                }
+                bands => {
+                    let each: Vec<String> = bands
+                        .iter()
+                        .map(|b| match b.kind {
+                            BandType::HiPass => format!("cuts below {}", hz(b.frequency)),
+                            _ => format!("{} at {}", db(b.gain), hz(b.frequency)),
+                        })
+                        .collect();
+                    ("Tone".into(), format!("{}.", each.join(", ")))
+                }
+            },
+            StageSpec::Deepfilternet3(p) => (
+                "Noise removal".into(),
+                format!(
+                    "DeepFilterNet3, up to {} on noise.",
+                    db(-p.attenuation_limit)
+                ),
+            ),
+            StageSpec::Expander(p) => (
+                "Gate".into(),
+                format!(
+                    "Lowers what stays under {}, at {}:1.",
+                    db(p.threshold),
+                    p.ratio
+                ),
+            ),
+            StageSpec::Compressor(p) => (
+                "Compressor".into(),
+                format!(
+                    "Above {} at {}:1, then {}.",
+                    db(p.threshold),
+                    p.ratio,
+                    db(p.makeup)
+                ),
+            ),
+            StageSpec::Gain(p) => ("Gain".into(), format!("{}.", db(p.db))),
+            StageSpec::Limiter(p) => ("Limiter".into(), format!("Never above {}.", db(p.ceiling))),
+        }
+    }
+
     fn build(&self, rate: u32) -> Result<Box<dyn Stage>> {
         Ok(match self {
             StageSpec::Deepfilternet3(p) => Box::new(Dfn3::new(p, rate)?),
@@ -181,5 +242,36 @@ impl Chain {
             s.process(buf);
             tap.extend_from_slice(buf);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stages_read_in_words() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../chains/awpro-v4.toml");
+        let file = ChainFile::load(&path).unwrap();
+        let s: Vec<(String, String)> = file.stages.iter().map(|s| s.summary()).collect();
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(s[0], pair("Hi-pass", "Cuts below 80 Hz."));
+        assert_eq!(
+            s[1],
+            pair("Noise removal", "DeepFilterNet3, up to −80 dB on noise.")
+        );
+        assert_eq!(
+            s[2],
+            pair("Gate", "Lowers what stays under −45 dB, at 2:1.")
+        );
+        assert_eq!(
+            s[3],
+            pair("Tone", "+3 dB at 90 Hz, −2 dB at 425 Hz, +3 dB at 3.5 kHz.")
+        );
+        assert_eq!(
+            s[4],
+            pair("Compressor", "Above −30 dB at 3:1, then +16 dB.")
+        );
+        assert_eq!(s[5], pair("Limiter", "Never above −1 dB."));
     }
 }

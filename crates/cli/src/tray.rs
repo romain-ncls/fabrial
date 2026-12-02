@@ -12,12 +12,13 @@ use fabrial_core::live::Probe;
 /// Shows the icon for the fabrial named `name`.
 pub fn start(name: &str, probe: Probe) -> Result<fabrial_tray::Tray> {
     let open = Arc::new(AtomicBool::new(false));
+    let who = name.to_string();
     let on_click: fabrial_tray::OnClick = Arc::new(move |x, y| {
         // While it's open, clicks outside it, the icon included, close it.
         if open.swap(true, SeqCst) {
             return;
         }
-        match popup(x, y) {
+        match popup(&who, x, y) {
             Ok(mut child) => {
                 let open = open.clone();
                 std::thread::spawn(move || {
@@ -34,9 +35,9 @@ pub fn start(name: &str, probe: Probe) -> Result<fabrial_tray::Tray> {
     fabrial_tray::spawn(name, probe, on_click)
 }
 
-fn popup(x: i32, y: i32) -> Result<Child> {
+fn popup(name: &str, x: i32, y: i32) -> Result<Child> {
     let mut cmd = Command::new(this_binary()?);
-    cmd.args(["popup", "--at", &format!("{x},{y}")])
+    cmd.args(["popup", "--name", name, "--at", &format!("{x},{y}")])
         .envs(session_env())
         .stdin(Stdio::null());
     cmd.spawn().context("starting `fabrial popup`")

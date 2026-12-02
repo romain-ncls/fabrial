@@ -123,6 +123,7 @@ pub struct Live {
     counters: Arc<Counters>,
     levels: Arc<Levels>,
     apps: Apps,
+    tap: Mutex<Option<Tap>>,
     stop: Arc<AtomicBool>,
     worker: Option<(Thread, Join)>,
     recorder: Option<JoinHandle<()>>,
@@ -220,6 +221,10 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
         }
         None => (None, None),
     };
+    // While a popup watches (`Tap`), the worker hands it (mic, output)
+    // pairs too, for the spectrum; what doesn't fit is dropped.
+    let (mut tap_tx, tap_rx) = RingBuffer::<[f32; 2]>::new(rate as usize / 2);
+    let tapping = Arc::new(AtomicBool::new(false));
 
     // The chain is built on the worker: DeepFilterNet's model can't move
     // between threads.
@@ -228,6 +233,7 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
     let join = {
         let counters = counters.clone();
         let levels = levels.clone();
+        let tapping = tapping.clone();
         let stop = stop.clone();
         let lost = lost.clone();
         spawn(Box::new(move || {
@@ -249,9 +255,9 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
             let mut gaps = 0;
             let piece = (rate as usize * PIECE_MS / 1000).max(1);
             let mut buf = vec![0f32; piece];
-            // The mic's samples, kept for the recorder before the chain
-            // overwrites them.
-            let mut mic = vec![0f32; if pairs_tx.is_some() { piece } else { 0 }];
+            // The mic's samples, kept for the recorder and the tap before
+            // the chain overwrites them.
+            let mut mic = vec![0f32; piece];
             // Each stage's output energy, for the meters (`levels`).
             let mut energy = vec![0f32; chain.len()];
             let idle_after = rate as usize * IDLE_AFTER_SECONDS;
@@ -272,7 +278,8 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
                 }
                 let buf = &mut buf[..n];
                 in_rx.pop_entire_slice(buf).expect("slots were counted");
-                if pairs_tx.is_some() {
+                let tap = tapping.load(Relaxed);
+                if pairs_tx.is_some() || tap {
                     mic[..n].copy_from_slice(buf);
                 }
                 let silent = buf.iter().all(|&s| s == 0.);
@@ -320,8 +327,6 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
                 zeros = if silent { zeros.saturating_add(n) } else { 0 };
                 let (_, left) = out_tx.push_partial_slice(buf);
                 counters.skipped.fetch_add(left.len() as u64, Relaxed);
-                // Counted once the output can read them.
-                counters.processed.fetch_add(n as u64, Relaxed);
                 if let Some(tx) = &mut pairs_tx {
                     let room = tx.slots().min(n);
                     if let Ok(chunk) = tx.write_chunk_uninit(room) {
@@ -329,6 +334,15 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
                     }
                     lost.fetch_add((n - room) as u64, Relaxed);
                 }
+                if tap {
+                    let room = tap_tx.slots().min(n);
+                    if let Ok(chunk) = tap_tx.write_chunk_uninit(room) {
+                        chunk.fill_from_iter(mic.iter().zip(buf.iter()).map(|(&m, &o)| [m, o]));
+                    }
+                }
+                // Last: once counted, the output, the recorder and the tap
+                // have them.
+                counters.processed.fetch_add(n as u64, Relaxed);
             }
         }))?
     };
@@ -383,6 +397,10 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
         counters,
         levels,
         apps,
+        tap: Mutex::new(Some(Tap {
+            rx: tap_rx,
+            on: tapping,
+        })),
         stop,
         worker: Some((thread, join)),
         recorder,
@@ -407,11 +425,37 @@ impl Apps {
     }
 }
 
+/// The mic's samples and the output's, in pairs, for the spectrum. The
+/// worker only hands them over while `watch(true)`: while a popup looks.
+pub struct Tap {
+    rx: Consumer<[f32; 2]>,
+    on: Arc<AtomicBool>,
+}
+
+impl Tap {
+    pub fn watch(&self, on: bool) {
+        self.on.store(on, Relaxed);
+    }
+
+    /// Hands the pairs that came since the last call to `f`, in order.
+    pub fn drain(&mut self, mut f: impl FnMut(f32, f32)) {
+        let n = self.rx.slots();
+        if let Ok(chunk) = self.rx.read_chunk(n) {
+            let (a, b) = chunk.as_slices();
+            for &[mic, out] in a.iter().chain(b) {
+                f(mic, out);
+            }
+            chunk.commit_all();
+        }
+    }
+}
+
 /// The worker's levels and counters, and the apps listening, for other
 /// threads: the tray icon, the popup. Reading never disturbs the worker.
 #[derive(Clone)]
 pub struct Probe {
     pub rate: u32,
+    chain_latency: usize,
     counters: Arc<Counters>,
     levels: Arc<Levels>,
     apps: Apps,
@@ -442,6 +486,15 @@ impl Probe {
         self.counters.played.load(Relaxed)
     }
 
+    /// How late fabrial's mic is on the one it reads: the chain's delay,
+    /// and what waits for the output on top of the block being read.
+    pub fn delay(&self) -> Duration {
+        let waiting = self.counters.waiting.load(Relaxed);
+        let block = self.counters.block.load(Relaxed);
+        let samples = self.chain_latency as u64 + waiting.saturating_sub(block);
+        Duration::from_secs_f64(samples as f64 / f64::from(self.rate))
+    }
+
     /// Times the output ran dry so far.
     pub fn gaps(&self) -> u64 {
         self.counters.gaps.load(Relaxed)
@@ -452,6 +505,7 @@ impl Live {
     pub fn probe(&self) -> Probe {
         Probe {
             rate: self.rate,
+            chain_latency: self.chain_latency,
             counters: self.counters.clone(),
             levels: self.levels.clone(),
             apps: self.apps.clone(),
@@ -461,6 +515,12 @@ impl Live {
     /// Where the audio system says which apps read fabrial's mic.
     pub fn apps(&self) -> Apps {
         self.apps.clone()
+    }
+
+    /// The pairs for the spectrum; there is one, for whoever takes it
+    /// first.
+    pub fn take_tap(&self) -> Option<Tap> {
+        self.tap.lock().ok()?.take()
     }
 
     pub fn stats(&self) -> Stats {
@@ -657,6 +717,42 @@ mod tests {
         assert!(r.stages.iter().all(|&db| (db + 13.5).abs() < 3.), "{r:?}");
         assert!(!r.light && r.retry_in.is_none());
         assert_eq!(probe.captured(), 9600);
+    }
+
+    /// The tap gets pairs only while watched: the mic's and the output's.
+    #[test]
+    fn the_tap_hands_pairs_while_watched() {
+        let (live, mut input, mut output) =
+            start(eq_chain(), Worker::default(), margin(0)).unwrap();
+        let mut tap = live.take_tap().unwrap();
+        assert!(live.take_tap().is_none(), "one tap only");
+        let mut run = |blocks: usize| {
+            for _ in 0..blocks {
+                input.push((0..480).map(|i| 0.1 * (i as f32 * 0.05).sin()));
+                while live.stats().processed < live.stats().captured {
+                    thread::yield_now();
+                }
+                output.pull(480, |_| {});
+            }
+        };
+        let count = |tap: &mut Tap| {
+            let (mut n, mut mic) = (0, 0f32);
+            tap.drain(|m, _| {
+                n += 1;
+                mic = mic.max(m.abs());
+            });
+            (n, mic)
+        };
+        run(10);
+        assert_eq!(count(&mut tap).0, 0);
+        tap.watch(true);
+        run(10);
+        let (n, mic) = count(&mut tap);
+        assert_eq!(n, 4800);
+        assert!((mic - 0.1).abs() < 0.01, "{mic}");
+        tap.watch(false);
+        run(10);
+        assert_eq!(count(&mut tap).0, 0);
     }
 
     /// Sound, two seconds of digital silence, sound: the chain idles for

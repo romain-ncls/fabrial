@@ -1,0 +1,83 @@
+//! What the service tells the popup over its socket, one JSON message per
+//! line: a `Hello` when the popup connects, then an `Update` about 30
+//! times a second. Levels are in dBFS (spectrum bands in dB, `spectrum`).
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum Message {
+    Hello(Hello),
+    Update(Update),
+}
+
+/// What doesn't change while fabrial runs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Hello {
+    /// The fabrial's name ("fabrial").
+    pub name: String,
+    pub version: String,
+    /// The chain's name ("awpro-v4"), and its stages in order.
+    pub chain: String,
+    pub stages: Vec<StageInfo>,
+    /// The spectrum's bands: their centres, in Hz.
+    pub bands: Vec<f32>,
+    /// Where calls are recorded (`Update::recording` says whether they are).
+    pub record_dir: String,
+    /// Apps that record from the headset are moved onto fabrial.s mic.
+    pub move_apps: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StageInfo {
+    /// As in the chain file ("expander").
+    pub kind: String,
+    /// For a person: "Gate", "Lowers what stays under −45 dB, at 2:1."
+    pub name: String,
+    pub settings: String,
+    /// The stage that steps aside when the laptop is too slow.
+    pub heavy: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Update {
+    /// The mic sends sound (fabrial got samples lately).
+    pub mic_alive: bool,
+    /// The mic's level, then each stage's output's.
+    pub mic: f32,
+    pub stages: Vec<f32>,
+    pub talking: bool,
+    /// The room's level while you're quiet, and as 0 to 3 bars.
+    pub room: Option<f32>,
+    pub noise_bars: u8,
+    /// The noise removal stepped aside; seconds until it tries again.
+    pub light: bool,
+    pub retry_in: Option<f32>,
+    /// The apps reading fabrial's mic.
+    pub apps: Vec<String>,
+    /// Recording calls is on.
+    pub recording: bool,
+    /// The chain's share of a core, lately (0 to 1).
+    pub cpu: f32,
+    /// Times the output ran dry since fabrial started.
+    pub gaps: u64,
+    /// How late fabrial's mic is on the headset's, in ms.
+    pub delay_ms: f32,
+    /// Per band, the mic's level and what's sent; None when nothing came
+    /// in since the last update.
+    pub spectrum: Option<Spectrum>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Spectrum {
+    pub mic: Vec<f32>,
+    pub sent: Vec<f32>,
+}
+
+/// The socket of the fabrial named `name`: `$XDG_RUNTIME_DIR/fabrial/<name>.sock`.
+/// None without a runtime directory.
+pub fn socket_path(name: &str) -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from)?;
+    dir.is_absolute()
+        .then(|| dir.join("fabrial").join(format!("{name}.sock")))
+}

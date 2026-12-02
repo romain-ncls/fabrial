@@ -8,6 +8,8 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+fabrial-core = { path = "../core" }
+serde_json.workspace = true
 # GPUI, Zed's UI library, as gpui-pre: a snapshot of Zed's published on
 # crates.io (the `gpui` crate there is a year old). Pinned: snapshots can
 # change anything.

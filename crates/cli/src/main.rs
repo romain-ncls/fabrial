@@ -4,6 +4,8 @@ mod render;
 #[cfg(target_os = "linux")]
 mod run;
 #[cfg(target_os = "linux")]
+mod serve;
+#[cfg(target_os = "linux")]
 mod tray;
 
 use std::path::PathBuf;
