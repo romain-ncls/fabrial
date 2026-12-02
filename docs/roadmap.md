@@ -134,31 +134,34 @@
   is a take for `fabrial render` and the scripts. Every stage's output comes
   from rendering it (`--taps`), and with every call recorded, a rolling
   buffer saved by a shortcut is no longer needed.
-- **Next: a tray icon and a popup.**
-  - **The icon** is a tuning fork. While you talk, its outline turns light
-    blue, it brightens with the level fabrial sends, and it rings (waves on
-    each side). A badge of one to three bars shows how much room noise it
-    takes out. An amber dot means the noise removal stepped aside.
-  - **The popup** has three tabs, details hidden until asked for.
-    - Live: the spectrum of the mic and of what's sent, as two lines;
-      whether you talk; the apps listening. Levels, room noise, delay and
-      gaps behind "Details".
-    - Chain: one row per stage with its level; a click shows its settings
-      and numbers. The noise removal shows when it stepped aside, and when
-      it tries again.
-    - Settings: recording on or off, a link to the recordings, moving apps
-      on or off.
-  - **What the service must give:**
-    - levels before and after each stage, measured by the chain's thread
-      without locks;
-    - the spectrum, computed on another thread, only while the popup is
-      open;
-    - the noise removal's state and its next try;
-    - the apps reading fabrial's mic, CPU and gaps.
-  - **Recording and moving apps become switches** that work while fabrial
-    runs, saved in `$XDG_CONFIG_HOME/fabrial/settings.toml`.
-  - **Steps:** the status in the service, the tray icon, a local socket,
-    the popup.
+- **Done: a tray icon and a popup** (see the README's Live section).
+  - **The icon** is a tuning fork, drawn by the service itself. While you
+    talk, its outline turns light blue, it brightens with the level
+    fabrial sends, and it rings (waves on each side). A badge of one to
+    three bars shows the room's noise; an amber dot, the noise removal
+    stepped aside; a stroke, no sound from the mic.
+  - **The popup** is `fabrial popup`, the same binary, started by a
+    click. Three tabs, details hidden until asked for: Live (the spectrum
+    of the mic and of what's sent, as two lines; whether you talk; the
+    apps listening), Chain (each stage's level, its settings on a click),
+    Settings (recording and moving apps, switched while fabrial runs).
+  - **What the service gives it,** over a socket: the levels before and
+    after each stage, measured by the chain's thread without locks; the
+    spectrum, worked out on another thread only while a popup is open;
+    the noise removal's state and next try; the apps, CPU, delay, gaps.
+  - **Placing it:** layer shell puts it over every window, by the screen's
+    edge. Hyprland doesn't give a new layer surface the keyboard, and no
+    layer surface hears of clicks elsewhere, so an invisible surface
+    under it catches them, as panels do for their menus. Some panels
+    (Quickshell's) don't say where the click was: the surface under the
+    pointer learns it as it appears, and the popup opens there.
+  - **It found a bug in recording:** a call was "an app reads fabrial's
+    mic", but PipeWire reads it all the time (it shares the mic's node
+    group), so on a test mic a call started 8 s before any app listened.
+    A call is now an app linked to fabrial's mic.
+  - **Still to tune:** talking means fabrial sends more than -45 dBFS,
+    and the noise bars sit at -70, -60 and -50 dBFS on the mic between
+    phrases, from the first take only.
 - **Offline render:** any chain version on any raw take.
 - **Analysis in the app:** what `analyze-take.sh` does today, plus DNSMOS
   (Microsoft's quality predictor, itself an ONNX model).

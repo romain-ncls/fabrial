@@ -63,12 +63,21 @@ prints the CPU the chain takes, the buffer it adds, and any gaps.
   with bars for the room's noise and an amber dot when the noise removal
   stepped aside. Hovering names the apps listening. Without a panel to
   show it, fabrial runs without it; `--no-tray` leaves it out.
-- **A click on the icon opens a popup:** the spectrum of the mic and of
-  what fabrial sends, whether you talk, the apps listening; each stage of
-  the chain with its level, and its settings on a click; the settings.
+- **A click on the icon opens a popup**, under the icon:
+  - Live: the spectrum of the mic and of what fabrial sends, whether you
+    talk, the apps listening; levels, room noise, delay, CPU and gaps
+    behind "Details".
+  - Chain: each stage with its level; a click shows its settings and its
+    levels in and out. The noise removal turns amber when it steps aside.
+  - Settings: recording calls and moving apps, switched while fabrial
+    runs, and a link to the recordings. The switches are saved in
+    `~/.config/fabrial/<name>.toml` and win over `--record` and
+    `--no-move`, which only give the defaults.
+
   It's `fabrial popup`, the same binary, reading what the service sends
   over `$XDG_RUNTIME_DIR/fabrial/<name>.sock`. Esc or a click elsewhere
-  closes it.
+  closes it. On Wayland it opens over every window, by the screen's
+  edge (layer shell); on GNOME, which can't, as a small window.
 
 Apps keep picking the headset. Whenever an app records from the mic fabrial
 reads, fabrial moves it onto its own mic, and puts it back on exit. It
@@ -103,10 +112,11 @@ or use another chain, override `ExecStart` with
 
 ### Recording calls
 
-`fabrial run --record` records each call: what fabrial got from the mic
-and what it sent, so a moment that sounded wrong can be heard again,
-measured, and run through another chain. It is off by default, also in the
-service: it records the people around you, not only you. To turn it on for
+fabrial can record each call: what it got from the mic and what it sent,
+so a moment that sounded wrong can be heard again, measured, and run
+through another chain. It is off by default, also in the service: it
+records the people around you, not only you. Turn it on with the popup's
+switch, which is saved; or by default with `fabrial run --record`, and for
 the service:
 
 ```sh
@@ -117,10 +127,12 @@ systemctl --user edit fabrial
 
 - **Where:** `~/.local/share/fabrial/recordings` (`$XDG_DATA_HOME`), or
   `--record-dir` (`FABRIAL_RECORD_DIR`).
-- **When:** while an app reads fabrial's mic. Each call gets a folder named
-  after its start, with `raw.flac` and `processed.flac` (48 kHz, aligned
-  sample for sample), `passages.txt` and `chain.toml`. It works as a take:
-  `fabrial render <folder>` and the analysis scripts take it as it is.
+- **When:** while an app is linked to fabrial's mic (level meters aside),
+  and recording is on; switched off, the call ends at once. Each call gets
+  a folder named after its start, with `raw.flac` and `processed.flac`
+  (48 kHz, aligned sample for sample), `passages.txt` and `chain.toml`. It
+  works as a take: `fabrial render <folder>` and the analysis scripts take
+  it as it is.
 - **What:** only where fabrial's output is audible (your voice, or what got
   through), with a second before and after; passages closer than two
   seconds join. And, at most every five minutes, ten seconds of background
