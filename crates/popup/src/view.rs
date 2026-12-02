@@ -174,7 +174,16 @@ impl Render for Popup {
             .text_size(px(13.))
             .child(header(&feed))
             .child(self.tabs(cx))
-            .child(body)
+            // What is under the tabs scrolls when it does not fit.
+            .child(
+                div()
+                    .id("body")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .pb(px(16.))
+                    .child(body),
+            )
     }
 }
 
@@ -375,7 +384,13 @@ impl Popup {
                                 this.details = !this.details;
                                 cx.notify();
                             }))
-                            .child(if details { "Hide details" } else { "Details" }),
+                            .child("Details")
+                            .child(
+                                div()
+                                    .text_size(px(8.))
+                                    .text_color(rgb(color::FAINT))
+                                    .child(if details { "▲" } else { "▼" }),
+                            ),
                     ),
             )
             .when(details, |d| {
@@ -431,8 +446,8 @@ impl Popup {
     fn spectrum(&self, h: &Hello) -> impl IntoElement {
         let (mic, sent) = self.shown.clone();
         let details = self.details;
-        // Shorter with the details open, so the apps still fit.
-        let chart = if details { 110. } else { 140. };
+        // The same height with the details open: what is under it stays put.
+        let chart = 140.;
         let legend = |label: &'static str, c: u32| {
             div()
                 .flex()
@@ -531,24 +546,26 @@ impl Popup {
                         }))
                     }),
             )
-            .when(details, |d| {
-                d.child(
-                    div()
-                        .relative()
-                        .h(px(14.))
-                        .mt(px(4.))
-                        .text_size(px(10.))
-                        .text_color(rgb(color::FAINT))
-                        .children(
+            // Always there, empty without the details, so that opening them
+            // moves nothing above them.
+            .child(
+                div()
+                    .relative()
+                    .h(px(14.))
+                    .mt(px(4.))
+                    .text_size(px(10.))
+                    .text_color(rgb(color::FAINT))
+                    .when(details, |d| {
+                        d.children(
                             [(100., "100"), (500., "500"), (1000., "1k"), (2000., "2k")].map(
                                 |(f, label)| {
                                     div().absolute().left(gpui::relative(at(f))).child(label)
                                 },
                             ),
                         )
-                        .child(div().absolute().right(px(0.)).child("8k Hz")),
-                )
-            })
+                        .child(div().absolute().right(px(0.)).child("8k Hz"))
+                    }),
+            )
     }
 
     fn chain(&self, h: &Hello, u: &Update, cx: &mut Context<Self>) -> AnyElement {
@@ -1082,7 +1099,9 @@ fn switch(on: bool) -> impl IntoElement {
 
 fn not_running() -> AnyElement {
     div()
-        .flex_1()
+        // The body scrolls, so it has no height to fill: it takes the
+        // popup's.
+        .h(px(440.))
         .flex()
         .flex_col()
         .items_center()
