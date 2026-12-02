@@ -7,6 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use fabrial_core::wire::TabsAt;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -14,6 +15,8 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     pub record: Option<bool>,
     pub move_apps: Option<bool>,
+    /// Where the popup's tabs go.
+    pub tabs: Option<TabsAt>,
 }
 
 /// The settings file of the fabrial named `name`.
@@ -66,6 +69,7 @@ mod tests {
         let s = Settings {
             record: Some(true),
             move_apps: Some(false),
+            tabs: Some(TabsAt::Bottom),
         };
         let text = toml::to_string(&s).unwrap();
         assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
@@ -74,7 +78,8 @@ mod tests {
             toml::from_str::<Settings>("record = false").unwrap(),
             Settings {
                 record: Some(false),
-                move_apps: None
+                move_apps: None,
+                tabs: None,
             }
         );
     }

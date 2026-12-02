@@ -5,7 +5,6 @@ mod render;
 mod run;
 #[cfg(target_os = "linux")]
 mod serve;
-#[cfg(target_os = "linux")]
 mod settings;
 #[cfg(target_os = "linux")]
 mod tray;

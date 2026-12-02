@@ -59,6 +59,8 @@ pub struct Update {
     pub recording: bool,
     /// Apps that record from the headset are moved onto fabrial's mic.
     pub move_apps: bool,
+    /// Where the popup's tabs go.
+    pub tabs: TabsAt,
     /// The chain's share of a core, lately (0 to 1).
     pub cpu: f32,
     /// Times the output ran dry since fabrial started.
@@ -92,4 +94,17 @@ pub enum Command {
     SetRecording { on: bool },
     /// Move apps onto fabrial's mic, or put them back.
     SetMoveApps { on: bool },
+    /// Put the popup's tabs there.
+    SetTabs { at: TabsAt },
+}
+
+/// Where the popup's tabs go: at its top, its bottom, or on the side
+/// nearest the tray icon (where the pointer is when it opens).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TabsAt {
+    #[default]
+    Auto,
+    Top,
+    Bottom,
 }

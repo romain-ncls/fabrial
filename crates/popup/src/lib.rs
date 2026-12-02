@@ -59,6 +59,8 @@ pub struct Options {
 #[derive(Clone, Copy, Default)]
 pub struct Start {
     pub tab: Tab,
+    /// Where the tabs go, as saved (`fabrial_core::wire::TabsAt`).
+    pub tabs: fabrial_core::wire::TabsAt,
     /// The details shown, and the second stage open (the noise removal in
     /// awpro-v4).
     pub details: bool,
@@ -91,11 +93,12 @@ pub fn run(opts: Options) -> Result<()> {
             eprintln!("fabrial: the popup's font: {e:#}");
         }
         let (close_after, start) = (opts.close_after, opts.start);
-        // The tabs go on the edge by the panel (`view::Popup::tabs`).
-        let build = move |tabs_bottom: bool| {
+        // Given whether the popup sits by a panel below it, for the tabs
+        // (`view::Popup::tabs`).
+        let build = move |by_bottom: bool| {
             let feed = feed.clone();
             move |window: &mut Window, cx: &mut App| {
-                cx.new(|cx| view::Popup::new(window, cx, feed, close_after, start, tabs_bottom))
+                cx.new(|cx| view::Popup::new(window, cx, feed, close_after, start, by_bottom))
             }
         };
         let fallback = build(true);

@@ -24,6 +24,8 @@ pub struct Args {
 }
 
 pub fn run(a: Args) -> anyhow::Result<()> {
+    // Read here, not asked of the service, so the tabs open in their place.
+    let tabs = crate::settings::load(&a.name).tabs.unwrap_or_default();
     fabrial_popup::run(fabrial_popup::Options {
         name: a.name,
         at: a.at.filter(|&p| p != (0, 0)),
@@ -31,6 +33,7 @@ pub fn run(a: Args) -> anyhow::Result<()> {
         start: Start {
             tab: a.tab,
             details: a.details,
+            tabs,
         },
     })
 }

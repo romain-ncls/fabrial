@@ -21,7 +21,7 @@ use anyhow::{Context, Result};
 use fabrial_core::live::{Probe, Switch, Tap};
 use fabrial_core::meter::Meter;
 use fabrial_core::spectrum::{self, Analyzer};
-use fabrial_core::wire::{self, Command, Hello, Message, Spectrum, Update};
+use fabrial_core::wire::{self, Command, Hello, Message, Spectrum, TabsAt, Update};
 use fabrial_pipewire::MoveApps;
 
 use crate::settings::{self, Settings};
@@ -59,17 +59,29 @@ pub struct Controls {
     pub name: String,
     pub recording: Switch,
     pub move_apps: MoveApps,
+    /// Where the popup's tabs go: only kept and saved, the popup uses it.
+    pub tabs: Mutex<TabsAt>,
 }
 
 impl Controls {
+    fn tabs(&self) -> TabsAt {
+        self.tabs.lock().map(|t| *t).unwrap_or_default()
+    }
+
     fn apply(&self, command: Command) {
         match command {
             Command::SetRecording { on } => self.recording.set(on),
             Command::SetMoveApps { on } => self.move_apps.set(on),
+            Command::SetTabs { at } => {
+                if let Ok(mut tabs) = self.tabs.lock() {
+                    *tabs = at;
+                }
+            }
         }
         let saved = Settings {
             record: Some(self.recording.get()),
             move_apps: Some(self.move_apps.get()),
+            tabs: Some(self.tabs()),
         };
         if let Err(e) = settings::save(&self.name, &saved) {
             eprintln!("fabrial: the switches won't last past a restart: {e:#}");
@@ -225,6 +237,7 @@ fn send(
             apps: probe.apps(),
             recording: controls.recording.get(),
             move_apps: controls.move_apps.get(),
+            tabs: controls.tabs(),
             cpu,
             gaps: probe.gaps(),
             delay_ms: probe.delay().as_secs_f32() * 1000.,

@@ -70,9 +70,10 @@ prints the CPU the chain takes, the buffer it adds, and any gaps.
   - Chain: each stage with its level; a click shows its settings and its
     levels in and out. The noise removal turns amber when it steps aside.
   - Settings: recording calls and moving apps, switched while fabrial
-    runs, and a link to the recordings. The switches are saved in
-    `~/.config/fabrial/<name>.toml` and win over `--record` and
-    `--no-move`, which only give the defaults.
+    runs, and a link to the recordings; where the tabs go (top, bottom,
+    or auto: on the side nearest the tray icon). They're saved in
+    `~/.config/fabrial/<name>.toml`, and the switches win over `--record`
+    and `--no-move`, which only give the defaults.
 
   It's `fabrial popup`, the same binary, reading what the service sends
   over `$XDG_RUNTIME_DIR/fabrial/<name>.sock`. Esc or a click elsewhere

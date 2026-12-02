@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use fabrial_core::wire::{Command, Hello, Update};
+use fabrial_core::wire::{Command, Hello, TabsAt, Update};
 use gpui::{
     AnyElement, App, ClickEvent, Context, FocusHandle, FontWeight, Hsla, IntoElement, KeyDownEvent,
     Render, SharedString, Window, canvas, div, prelude::*, px, rgb, rgba,
@@ -74,8 +74,13 @@ pub struct Popup {
     shown: (Vec<f32>, Vec<f32>),
     /// Switches just flipped, and when (`Switch`).
     pending: [Option<(bool, Instant)>; 2],
-    /// The tabs are at the bottom: the popup is by a panel below it.
-    tabs_bottom: bool,
+    /// The popup sits by a panel below it: `TabsAt::Auto` puts the tabs at
+    /// its bottom.
+    by_bottom: bool,
+    /// Where the tabs go: as saved when it opened, as just chosen (until
+    /// the service says so too), else as the service says.
+    tabs_saved: TabsAt,
+    tabs_pending: Option<(TabsAt, Instant)>,
     start: Instant,
     close_after: Option<Duration>,
     focus: FocusHandle,
@@ -88,7 +93,7 @@ impl Popup {
         feed: Shared,
         close_after: Option<Duration>,
         start: crate::Start,
-        tabs_bottom: bool,
+        by_bottom: bool,
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -110,7 +115,9 @@ impl Popup {
             open_stage: start.details.then_some(1),
             shown: (Vec::new(), Vec::new()),
             pending: [None; 2],
-            tabs_bottom,
+            by_bottom,
+            tabs_saved: start.tabs,
+            tabs_pending: None,
             start: Instant::now(),
             close_after,
             focus,
@@ -157,7 +164,12 @@ impl Render for Popup {
             },
             _ => not_running(),
         };
-        let tabs = self.tabs(self.tabs_bottom, cx);
+        let bottom = match self.tabs_at(feed.update.as_ref()) {
+            TabsAt::Top => false,
+            TabsAt::Bottom => true,
+            TabsAt::Auto => self.by_bottom,
+        };
+        let tabs = self.tabs(bottom, cx);
         // What is between the header and the tabs scrolls when it does not
         // fit.
         let body = div()
@@ -187,7 +199,7 @@ impl Render for Popup {
             .text_color(rgb(color::TEXT))
             .text_size(px(13.))
             .child(header(&feed));
-        match self.tabs_bottom {
+        match bottom {
             true => popup.child(body).child(tabs),
             false => popup.child(tabs).child(body),
         }
@@ -292,67 +304,65 @@ fn header(feed: &Feed) -> impl IntoElement {
 }
 
 impl Popup {
-    /// The tabs, as a phone app has them: each icon over its name, the one
-    /// open in blue. On the popup's edge nearest the tray icon (`bottom`),
-    /// where the pointer already is.
+    /// The tabs, at the popup's top or bottom (`TabsAt`).
     fn tabs(&self, bottom: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tab = |which: Tab, label: &'static str, icon: Icon, cx: &mut Context<Self>| {
             let on = self.tab == which;
-            let c = if on { color::SENT } else { color::MUTED };
             div()
                 .id(label)
                 .flex_1()
-                .h_full()
+                .h(px(34.))
                 .flex()
-                .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(3.))
+                .gap(px(6.))
+                .rounded(px(8.))
                 .cursor_pointer()
-                .text_color(rgb(c))
+                .text_color(rgb(if on { color::TEXT } else { color::MUTED }))
+                .when(on, |d| {
+                    d.bg(rgb(color::TAB_ON)).font_weight(FontWeight::SEMIBOLD)
+                })
                 .when(!on, |d| d.hover(|s| s.text_color(rgb(color::TEXT))))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.tab = which;
                     cx.notify();
                 }))
                 .child(
-                    div()
-                        .w(px(52.))
-                        .h(px(26.))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(on, |d| d.bg(rgba(color::CHIP)))
-                        .child(
-                            canvas(
-                                |_, _, _| (),
-                                move |bounds, (), window, _| {
-                                    window.paint_path(paint::icon(bounds, icon), rgb(c));
-                                },
-                            )
-                            .size(px(18.)),
-                        ),
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            let c = if on { color::TEXT } else { color::MUTED };
+                            window.paint_path(paint::icon(bounds, icon), rgb(c));
+                        },
+                    )
+                    .size(px(15.)),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
-                        .child(label),
-                )
+                .child(label)
         };
         div()
-            .flex()
             .flex_shrink_0()
-            .h(px(60.))
-            .px(px(8.))
+            .mx(px(16.))
+            .when(bottom, |d| d.mt(px(8.)).mb(px(16.)))
+            .p(px(4.))
+            .flex()
+            .gap(px(4.))
+            .rounded(px(11.))
             .bg(rgb(color::TABS))
+            .border_1()
             .border_color(rgba(color::LINE))
-            .when(bottom, |d| d.border_t_1())
-            .when(!bottom, |d| d.border_b_1())
             .child(tab(Tab::Live, "Live", Icon::Live, cx))
             .child(tab(Tab::Chain, "Chain", Icon::Chain, cx))
             .child(tab(Tab::Settings, "Settings", Icon::Settings, cx))
+    }
+
+    /// Where the tabs go: as just chosen, until the service says so too (or
+    /// a moment passes); else as the service says; else as saved.
+    fn tabs_at(&self, u: Option<&Update>) -> TabsAt {
+        match (self.tabs_pending, u) {
+            (Some((at, since)), _) if since.elapsed() < PENDING_FOR => at,
+            (_, Some(u)) => u.tabs,
+            _ => self.tabs_saved,
+        }
     }
 
     fn live(&self, h: &Hello, u: &Update, cx: &mut Context<Self>) -> AnyElement {
@@ -942,6 +952,19 @@ impl Popup {
             this.flip(Switch::MoveApps, !move_apps);
             cx.notify();
         });
+        let tabs_at = self.tabs_at(Some(u));
+        let mut choices = Vec::with_capacity(3);
+        for (id, label, at) in [
+            ("tabs-top", "Top", TabsAt::Top),
+            ("tabs-bottom", "Bottom", TabsAt::Bottom),
+            ("tabs-auto", "Auto", TabsAt::Auto),
+        ] {
+            let pick = cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.set_tabs(at);
+                cx.notify();
+            });
+            choices.push(choice(id, label, tabs_at == at, pick));
+        }
         let dir = h.record_dir.clone();
         div()
             .mx(px(16.))
@@ -1013,6 +1036,46 @@ impl Popup {
                 move_apps,
                 flip_move_apps,
             )))
+            .child(div().mt(px(14.)).child(section("POPUP")))
+            .child(
+                card().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .p(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Tabs"),
+                                )
+                                .child(
+                                    div()
+                                        .mt(px(2.))
+                                        .text_size(px(12.))
+                                        .text_color(rgb(color::MUTED))
+                                        .child("Auto: on the side nearest the tray icon."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .p(px(3.))
+                                .gap(px(2.))
+                                .rounded(px(8.))
+                                .bg(rgb(color::TABS))
+                                .border_1()
+                                .border_color(rgba(color::LINE))
+                                .children(choices),
+                        ),
+                ),
+            )
             .child(
                 div()
                     .mt(px(20.))
@@ -1030,6 +1093,11 @@ impl Popup {
             Some((on, at)) if at.elapsed() < PENDING_FOR => on,
             _ => from_service,
         }
+    }
+
+    fn set_tabs(&mut self, at: TabsAt) {
+        self.tabs_pending =
+            crate::feed::send(&self.feed, &Command::SetTabs { at }).then(|| (at, Instant::now()));
     }
 
     fn flip(&mut self, which: Switch, on: bool) {
@@ -1051,6 +1119,9 @@ impl Popup {
                 self.pending[which as usize] = None;
             }
         }
+        if self.tabs_pending.is_some_and(|(at, _)| at == u.tabs) {
+            self.tabs_pending = None;
+        }
     }
 }
 
@@ -1063,6 +1134,31 @@ enum Switch {
 
 /// A flip waits this long for the service to show it.
 const PENDING_FOR: Duration = Duration::from_secs(2);
+
+/// One choice of a small segmented control, as the tabs are drawn.
+fn choice(
+    id: &'static str,
+    label: &'static str,
+    on: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(26.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(rgb(if on { color::TEXT } else { color::MUTED }))
+        .when(on, |d| {
+            d.bg(rgb(color::TAB_ON)).font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(!on, |d| d.hover(|s| s.text_color(rgb(color::TEXT))))
+        .on_click(on_click)
+        .child(label)
+}
 
 fn switch_row(
     id: &'static str,

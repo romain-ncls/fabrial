@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use fabrial_core::ChainFile;
 use fabrial_core::recorder::RecordOptions;
 use fabrial_core::spectrum::Analyzer;
-use fabrial_core::wire::{Hello, StageInfo};
+use fabrial_core::wire::{Hello, StageInfo, TabsAt};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -101,7 +101,7 @@ pub fn run(a: Args) -> Result<()> {
         recording,
         no_light: a.test_no_light,
         slower: a.test_slower,
-        started: Some(started(hello, !a.no_tray)),
+        started: Some(started(hello, saved.tabs.unwrap_or_default(), !a.no_tray)),
     })
 }
 
@@ -133,13 +133,14 @@ fn hello(name: &str, chain: &ChainFile, record_dir: &std::path::Path) -> Hello {
 
 /// Once the chain runs: the popup's socket, and the tray icon. Without a
 /// runtime folder, a panel or a session bus, fabrial runs on without them.
-fn started(hello: Hello, tray: bool) -> fabrial_pipewire::Started {
+fn started(hello: Hello, tabs: TabsAt, tray: bool) -> fabrial_pipewire::Started {
     Box::new(move |live, move_apps| {
         let name = hello.name.clone();
         let controls = crate::serve::Controls {
             name: name.clone(),
             recording: live.recording(),
             move_apps,
+            tabs: std::sync::Mutex::new(tabs),
         };
         let server = crate::serve::start(hello, live.probe(), live.take_tap(), controls)
             .inspect_err(|e| eprintln!("fabrial: no socket for the popup: {e:#}"))
