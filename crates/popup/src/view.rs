@@ -612,13 +612,15 @@ impl Popup {
                 .child(
                     div().w(px(16.)).flex().justify_center().child(
                         div()
-                            .size(px(8.))
+                            .size(px(10.))
                             .rounded_full()
                             .when(lit, |d| {
                                 d.bg(rgb(color::BLUE))
                                     .shadow(vec![glow(rgb(color::BLUE).into(), 8.)])
                             })
-                            .when(!lit, |d| d.border_2().border_color(rgb(0x6F82B0))),
+                            .when(!lit, |d| {
+                                d.bg(rgb(color::BG)).border_2().border_color(rgb(0x6F82B0))
+                            }),
                     ),
                 )
                 .child(
@@ -715,11 +717,12 @@ impl Popup {
             .flex()
             .gap(px(10.))
             .child(
-                div().w(px(16.)).flex_shrink_0().flex().justify_center().pt(px(15.)).child(
+                div().w(px(16.)).flex_shrink_0().flex().justify_center().pt(px(14.)).child(
                     div()
-                        .size(px(10.))
+                        .size(px(12.))
                         .rounded_full()
-                        .bg(Hsla::from(dot).opacity(if aside { 1. } else { 0.35 + 0.65 * lvl }))
+                        // Solid, dimmer when the stage is quiet: the line stays behind it.
+                        .bg(over_bg(dot, if aside { 1. } else { 0.35 + 0.65 * lvl }))
                         .border_2()
                         .border_color(rgb(color::BG))
                         // It glows with the stage's level, as a light would.
@@ -849,6 +852,19 @@ fn flow(bounds: gpui::Bounds<gpui::Pixels>, t: f32, window: &mut Window) {
             window.paint_quad(gpui::fill(dash, rgba(0x5B9BFFBF)));
         }
         y += PERIOD;
+    }
+}
+
+/// `c` as if laid at `k` (0 to 1) over the popup's background: solid, so
+/// what's behind doesn't show through.
+fn over_bg(c: gpui::Rgba, k: f32) -> gpui::Rgba {
+    let bg = rgb(color::BG);
+    let mix = |a: f32, b: f32| a + (b - a) * k;
+    gpui::Rgba {
+        r: mix(bg.r, c.r),
+        g: mix(bg.g, c.g),
+        b: mix(bg.b, c.b),
+        a: 1.,
     }
 }
 
