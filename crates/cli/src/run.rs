@@ -28,7 +28,8 @@ pub struct Args {
     #[arg(long, default_value_t = 10)]
     stats: u64,
     /// Leave apps where they are. By default, apps that record from the mic
-    /// are moved onto the "fabrial" mic.
+    /// are moved onto the "fabrial" mic. The popup's switch, once flipped,
+    /// wins over this (~/.config/fabrial/<name>.toml).
     #[arg(long)]
     no_move: bool,
     /// The name apps show for the virtual mic; its PipeWire node is
@@ -40,7 +41,8 @@ pub struct Args {
     /// where fabrial's output is audible (with a second around), plus now
     /// and then a sample of background noise it removed. Off by default. A
     /// service turns it on with FABRIAL_RECORD=1 (a drop-in:
-    /// `systemctl --user edit fabrial`).
+    /// `systemctl --user edit fabrial`). The popup's switch, once flipped,
+    /// wins over this (~/.config/fabrial/<name>.toml).
     #[arg(long, env = "FABRIAL_RECORD", value_parser = clap::builder::BoolishValueParser::new())]
     record: bool,
     /// Where calls are recorded. Default: $XDG_DATA_HOME/fabrial/recordings
@@ -74,34 +76,37 @@ pub fn run(a: Args) -> Result<()> {
         Some(d) => d,
         None => default_record_dir()?,
     };
-    let record = match a.record {
-        true => Some(RecordOptions {
-            dir: record_dir.clone(),
-            max_bytes: (a.record_max_gb * 1e9) as u64,
-            chain_text: std::fs::read_to_string(&a.chain)
-                .with_context(|| format!("reading {}", a.chain.display()))?,
-        }),
-        false => None,
-    };
+    // Where calls go is always known, so recording can be switched on
+    // while fabrial runs.
+    let record = Some(RecordOptions {
+        dir: record_dir.clone(),
+        max_bytes: (a.record_max_gb * 1e9) as u64,
+        chain_text: std::fs::read_to_string(&a.chain)
+            .with_context(|| format!("reading {}", a.chain.display()))?,
+    });
+    // The switches as the popup left them, else as the flags say.
+    let saved = crate::settings::load(&a.name);
+    let recording = saved.record.unwrap_or(a.record);
+    let move_apps = saved.move_apps.unwrap_or(!a.no_move);
     let chain = ChainFile::load(&a.chain)?;
-    let hello = hello(&a.name, &chain, &record_dir, !a.no_move);
-    let recording = record.is_some();
+    let hello = hello(&a.name, &chain, &record_dir);
     fabrial_pipewire::run(fabrial_pipewire::Options {
         name: a.name,
         chain,
         mic: a.mic,
         margin_ms: a.margin,
         stats_every: (a.stats > 0).then(|| Duration::from_secs(a.stats)),
-        move_apps: !a.no_move,
+        move_apps,
         record,
+        recording,
         no_light: a.test_no_light,
         slower: a.test_slower,
-        started: Some(started(hello, recording, !a.no_tray)),
+        started: Some(started(hello, !a.no_tray)),
     })
 }
 
 /// What the popup learns when it connects.
-fn hello(name: &str, chain: &ChainFile, record_dir: &std::path::Path, move_apps: bool) -> Hello {
+fn hello(name: &str, chain: &ChainFile, record_dir: &std::path::Path) -> Hello {
     Hello {
         name: name.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -123,16 +128,20 @@ fn hello(name: &str, chain: &ChainFile, record_dir: &std::path::Path, move_apps:
             .centres()
             .to_vec(),
         record_dir: record_dir.display().to_string(),
-        move_apps,
     }
 }
 
 /// Once the chain runs: the popup's socket, and the tray icon. Without a
 /// runtime folder, a panel or a session bus, fabrial runs on without them.
-fn started(hello: Hello, recording: bool, tray: bool) -> fabrial_pipewire::Started {
-    Box::new(move |live| {
+fn started(hello: Hello, tray: bool) -> fabrial_pipewire::Started {
+    Box::new(move |live, move_apps| {
         let name = hello.name.clone();
-        let server = crate::serve::start(hello, live.probe(), live.take_tap(), recording)
+        let controls = crate::serve::Controls {
+            name: name.clone(),
+            recording: live.recording(),
+            move_apps,
+        };
+        let server = crate::serve::start(hello, live.probe(), live.take_tap(), controls)
             .inspect_err(|e| eprintln!("fabrial: no socket for the popup: {e:#}"))
             .ok();
         let tray = tray

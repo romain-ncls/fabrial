@@ -128,13 +128,18 @@ impl Mover {
     /// Removes the targets fabrial set. They reach PipeWire on the next
     /// round trip.
     pub fn restore(&self) {
+        self.state.borrow_mut().restore();
+    }
+
+    /// Switches moving apps on or off while fabrial runs. Off puts back
+    /// the apps it moved, as on exit; on moves those reading the mic now.
+    pub fn set_move_apps(&self, on: bool) {
         let mut st = self.state.borrow_mut();
-        if let Some(md) = &st.metadata {
-            for &id in &st.moved {
-                md.set_property(id, "target.object", None, None);
-            }
+        st.move_apps = on;
+        match on {
+            true => st.consider_all(),
+            false => st.restore(),
         }
-        st.moved.clear();
     }
 }
 
@@ -224,6 +229,15 @@ fn watch_stream(
 }
 
 impl State {
+    fn restore(&mut self) {
+        if let Some(md) = &self.metadata {
+            for &id in &self.moved {
+                md.set_property(id, "target.object", None, None);
+            }
+        }
+        self.moved.clear();
+    }
+
     fn removed(&mut self, id: u32) {
         self.nodes.remove(&id);
         self.links.remove(&id);

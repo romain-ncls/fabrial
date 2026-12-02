@@ -13,7 +13,9 @@ clap = { version = "4", features = ["derive", "env"] }
 fabrial-core = { path = "../core" }
 fabrial-popup = { path = "../popup" }
 hound = "3"
+serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fabrial-pipewire = { path = "../pipewire" }

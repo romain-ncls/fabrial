@@ -27,6 +27,8 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::io::Cursor;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -45,8 +47,29 @@ use spa::pod::{Object, Pod, Value};
 mod mover;
 mod realtime;
 
-/// What `Options::started` runs.
-pub type Started = Box<dyn FnOnce(&Live) -> Box<dyn Any>>;
+/// What `Options::started` runs: given the chain running, and the switch
+/// for moving apps.
+pub type Started = Box<dyn FnOnce(&Live, MoveApps) -> Box<dyn Any>>;
+
+/// Moving apps onto fabrial's mic, switched on or off from any thread.
+#[derive(Clone)]
+pub struct MoveApps {
+    tx: pw::channel::Sender<bool>,
+    on: Arc<AtomicBool>,
+}
+
+impl MoveApps {
+    pub fn get(&self) -> bool {
+        self.on.load(Ordering::Relaxed)
+    }
+
+    /// Off puts back the apps fabrial moved; on moves those reading the
+    /// mic it reads.
+    pub fn set(&self, on: bool) {
+        self.on.store(on, Ordering::Relaxed);
+        let _ = self.tx.send(on);
+    }
+}
 
 /// The name apps show for the virtual mic. Its node, what `pactl` and
 /// `pw-record --target` use, is this name with `_source` added.
@@ -66,8 +89,11 @@ pub struct Options {
     pub stats_every: Option<Duration>,
     /// Move apps that record from the mic onto fabrial's mic.
     pub move_apps: bool,
-    /// Record calls (`fabrial_core::recorder`). None: no recording.
+    /// Where and how calls are recorded (`fabrial_core::recorder`). None:
+    /// never.
     pub record: Option<RecordOptions>,
+    /// Calls are recorded at the start; it can be switched while it runs.
+    pub recording: bool,
     /// For tests: never skip the noise removal, however slow the chain gets.
     pub no_light: bool,
     /// For tests: makes the chain this many times slower.
@@ -124,12 +150,11 @@ pub fn run(opts: Options) -> Result<()> {
         live::Options {
             margin,
             record: opts.record,
+            recording: opts.recording,
             no_light: opts.no_light,
             slower: opts.slower,
         },
     )?;
-    // Dropped when `run` returns, after the streams.
-    let _started = opts.started.map(|f| f(&live));
     let group = format!("fabrial-{}", std::process::id());
     let own: mover::OwnIds = Rc::new(Cell::new((u32::MAX, u32::MAX)));
     // It always watches which apps listen; it moves them only when asked.
@@ -139,6 +164,22 @@ pub fn run(opts: Options) -> Result<()> {
         opts.move_apps,
         live.apps(),
     )?));
+    // Moving apps, switched from other threads (the popup's socket).
+    let (move_tx, move_rx) = pw::channel::channel::<bool>();
+    let _move_rx = move_rx.attach(mainloop.loop_(), {
+        let mover = mover.clone();
+        move |on| {
+            if let Some(m) = &mover {
+                m.set_move_apps(on);
+            }
+        }
+    });
+    let move_apps = MoveApps {
+        tx: move_tx,
+        on: Arc::new(AtomicBool::new(opts.move_apps)),
+    };
+    // Dropped when `run` returns, after the streams.
+    let _started = opts.started.map(|f| f(&live, move_apps));
 
     let mut props = stream_props(&group);
     props.insert(*pw::keys::MEDIA_CATEGORY, "Capture");

@@ -2,13 +2,13 @@
 //! own and kept for the view. When the service isn't there, or goes away,
 //! it tries again every half second.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use fabrial_core::wire::{self, Hello, Message, Spectrum, Update};
+use fabrial_core::wire::{self, Command, Hello, Message, Spectrum, Update};
 
 #[derive(Default, Clone)]
 pub struct Feed {
@@ -17,6 +17,8 @@ pub struct Feed {
     pub update: Option<Update>,
     /// The last spectrum that came: updates without one keep it.
     pub spectrum: Option<Spectrum>,
+    /// Where commands go, while connected.
+    writer: Option<Arc<UnixStream>>,
 }
 
 pub type Shared = Arc<Mutex<Feed>>;
@@ -36,6 +38,7 @@ pub fn spawn(name: String) -> Shared {
                 }
                 if let Ok(mut f) = feed.lock() {
                     f.connected = false;
+                    f.writer = None;
                 }
                 thread::sleep(Duration::from_millis(500));
             }
@@ -45,6 +48,9 @@ pub fn spawn(name: String) -> Shared {
 }
 
 fn read(stream: UnixStream, feed: &Shared) {
+    if let Ok(mut f) = feed.lock() {
+        f.writer = stream.try_clone().ok().map(Arc::new);
+    }
     for line in BufReader::new(stream).lines() {
         let Ok(line) = line else {
             return;
@@ -66,4 +72,15 @@ fn read(stream: UnixStream, feed: &Shared) {
             }
         }
     }
+}
+
+/// Sends a command to the service; false when it isn't there.
+pub fn send(feed: &Shared, command: &Command) -> bool {
+    let writer = feed.lock().ok().and_then(|f| f.writer.clone());
+    let Some(w) = writer else {
+        return false;
+    };
+    let mut line = serde_json::to_vec(command).expect("commands always serialize");
+    line.push(b'\n');
+    (&*w).write_all(&line).is_ok()
 }

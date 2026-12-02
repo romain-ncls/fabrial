@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -18,10 +18,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use fabrial_core::live::{Probe, Tap};
+use fabrial_core::live::{Probe, Switch, Tap};
 use fabrial_core::meter::Meter;
 use fabrial_core::spectrum::{self, Analyzer};
-use fabrial_core::wire::{self, Hello, Message, Spectrum, Update};
+use fabrial_core::wire::{self, Command, Hello, Message, Spectrum, Update};
+use fabrial_pipewire::MoveApps;
+
+use crate::settings::{self, Settings};
 
 /// The spectrum's bands.
 pub const BANDS: usize = 48;
@@ -50,8 +53,32 @@ impl Drop for Server {
     }
 }
 
+/// The switches the popup flips, and where they're saved.
+pub struct Controls {
+    /// The fabrial's name, for its settings file.
+    pub name: String,
+    pub recording: Switch,
+    pub move_apps: MoveApps,
+}
+
+impl Controls {
+    fn apply(&self, command: Command) {
+        match command {
+            Command::SetRecording { on } => self.recording.set(on),
+            Command::SetMoveApps { on } => self.move_apps.set(on),
+        }
+        let saved = Settings {
+            record: Some(self.recording.get()),
+            move_apps: Some(self.move_apps.get()),
+        };
+        if let Err(e) = settings::save(&self.name, &saved) {
+            eprintln!("fabrial: the switches won't last past a restart: {e:#}");
+        }
+    }
+}
+
 /// Opens the socket of the fabrial named `hello.name`.
-pub fn start(hello: Hello, probe: Probe, tap: Option<Tap>, recording: bool) -> Result<Server> {
+pub fn start(hello: Hello, probe: Probe, tap: Option<Tap>, controls: Controls) -> Result<Server> {
     let path = wire::socket_path(&hello.name).context("no XDG_RUNTIME_DIR for the socket")?;
     let dir = path.parent().expect("a file in a folder");
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -64,18 +91,19 @@ pub fn start(hello: Hello, probe: Probe, tap: Option<Tap>, recording: bool) -> R
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let clients = Clients::default();
+    let controls = Arc::new(controls);
     let accept = thread::Builder::new()
         .name("fabrial-socket".into())
         .spawn({
-            let (stop, clients) = (stop.clone(), clients.clone());
+            let (stop, clients, controls) = (stop.clone(), clients.clone(), controls.clone());
             let hello = Message::Hello(hello);
-            move || accept(listener, &hello, &clients, &stop)
+            move || accept(listener, &hello, &clients, &controls, &stop)
         })?;
     let send = thread::Builder::new()
         .name("fabrial-status".into())
         .spawn({
             let (stop, clients) = (stop.clone(), clients.clone());
-            move || send(probe, tap, recording, &clients, &stop)
+            move || send(probe, tap, &controls, &clients, &stop)
         })?;
     Ok(Server {
         path,
@@ -90,7 +118,13 @@ fn line(m: &Message) -> Vec<u8> {
     l
 }
 
-fn accept(listener: UnixListener, hello: &Message, clients: &Clients, stop: &AtomicBool) {
+fn accept(
+    listener: UnixListener,
+    hello: &Message,
+    clients: &Clients,
+    controls: &Arc<Controls>,
+    stop: &AtomicBool,
+) {
     let hello = line(hello);
     while !stop.load(Relaxed) {
         match listener.accept() {
@@ -98,8 +132,27 @@ fn accept(listener: UnixListener, hello: &Message, clients: &Clients, stop: &Ato
                 let ok = s.set_nonblocking(false).is_ok()
                     && s.set_write_timeout(Some(WRITE_TIMEOUT)).is_ok()
                     && s.write_all(&hello).is_ok();
+                let reader = s.try_clone();
                 if ok && let Ok(mut c) = clients.lock() {
                     c.push(s);
+                }
+                // The popup's commands, until it closes: on a thread of its
+                // own, which ends with the popup.
+                if let (true, Ok(reader)) = (ok, reader) {
+                    let controls = controls.clone();
+                    let _ = thread::Builder::new()
+                        .name("fabrial-commands".into())
+                        .spawn(move || {
+                            for l in BufReader::new(reader).lines() {
+                                let Ok(l) = l else {
+                                    break;
+                                };
+                                match serde_json::from_str::<Command>(&l) {
+                                    Ok(c) => controls.apply(c),
+                                    Err(e) => eprintln!("fabrial: a command from the popup: {e}"),
+                                }
+                            }
+                        });
                 }
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(50)),
@@ -111,7 +164,13 @@ fn accept(listener: UnixListener, hello: &Message, clients: &Clients, stop: &Ato
     }
 }
 
-fn send(probe: Probe, mut tap: Option<Tap>, recording: bool, clients: &Clients, stop: &AtomicBool) {
+fn send(
+    probe: Probe,
+    mut tap: Option<Tap>,
+    controls: &Controls,
+    clients: &Clients,
+    stop: &AtomicBool,
+) {
     let mut meter = Meter::new();
     let mut analyzer = Analyzer::new(probe.rate, BANDS);
     let mut mic = VecDeque::with_capacity(spectrum::SIZE);
@@ -164,7 +223,8 @@ fn send(probe: Probe, mut tap: Option<Tap>, recording: bool, clients: &Clients, 
             light: status.light,
             retry_in: status.retry_in.map(|d| d.as_secs_f32()),
             apps: probe.apps(),
-            recording,
+            recording: controls.recording.get(),
+            move_apps: controls.move_apps.get(),
             cpu,
             gaps: probe.gaps(),
             delay_ms: probe.delay().as_secs_f32() * 1000.,

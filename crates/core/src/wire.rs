@@ -1,6 +1,8 @@
-//! What the service tells the popup over its socket, one JSON message per
-//! line: a `Hello` when the popup connects, then an `Update` about 30
-//! times a second. Levels are in dBFS (spectrum bands in dB, `spectrum`).
+//! What the service and the popup tell each other over the service's
+//! socket, one JSON message per line. The service sends a `Hello` when the
+//! popup connects, then an `Update` about 30 times a second; the popup
+//! sends a `Command` when a switch is flipped. Levels are in dBFS
+//! (spectrum bands in dB, `spectrum`).
 
 use serde::{Deserialize, Serialize};
 
@@ -24,8 +26,6 @@ pub struct Hello {
     pub bands: Vec<f32>,
     /// Where calls are recorded (`Update::recording` says whether they are).
     pub record_dir: String,
-    /// Apps that record from the headset are moved onto fabrial.s mic.
-    pub move_apps: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -57,6 +57,8 @@ pub struct Update {
     pub apps: Vec<String>,
     /// Recording calls is on.
     pub recording: bool,
+    /// Apps that record from the headset are moved onto fabrial's mic.
+    pub move_apps: bool,
     /// The chain's share of a core, lately (0 to 1).
     pub cpu: f32,
     /// Times the output ran dry since fabrial started.
@@ -80,4 +82,14 @@ pub fn socket_path(name: &str) -> Option<std::path::PathBuf> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from)?;
     dir.is_absolute()
         .then(|| dir.join("fabrial").join(format!("{name}.sock")))
+}
+
+/// What the popup asks of the service.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum Command {
+    /// Record calls, or stop.
+    SetRecording { on: bool },
+    /// Move apps onto fabrial's mic, or put them back.
+    SetMoveApps { on: bool },
 }

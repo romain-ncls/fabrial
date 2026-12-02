@@ -47,7 +47,7 @@ use anyhow::{Context, Result, anyhow};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::levels::{Levels, Reading};
-use crate::light::{Governor, Switch};
+use crate::light::{self, Governor};
 use crate::recorder::{self, RecordOptions};
 use crate::{Chain, ChainFile};
 
@@ -124,6 +124,7 @@ pub struct Live {
     levels: Arc<Levels>,
     apps: Apps,
     tap: Mutex<Option<Tap>>,
+    recording: Switch,
     stop: Arc<AtomicBool>,
     worker: Option<(Thread, Join)>,
     recorder: Option<JoinHandle<()>>,
@@ -187,8 +188,10 @@ pub struct Output {
 pub struct Options {
     /// The least delay the output keeps, in samples.
     pub margin: usize,
-    /// Record calls too (`recorder`).
+    /// Where and how calls are recorded (`recorder`); None, never.
     pub record: Option<RecordOptions>,
+    /// Whether calls are recorded at the start (`Live::recording`).
+    pub recording: bool,
     /// Never go light (`light`), however slow the chain gets. For tests.
     pub no_light: bool,
     /// Makes the chain this many times slower (1 or less: as it is), as on
@@ -201,9 +204,11 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
     let Options {
         margin,
         record,
+        recording,
         no_light,
         slower,
     } = opts;
+    let recording = Switch::new(recording);
     let rate = file.rate;
     let levels = Arc::new(Levels::new(file.stages.len()));
     let capacity = rate as usize * RING_SECONDS;
@@ -234,6 +239,7 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
         let counters = counters.clone();
         let levels = levels.clone();
         let tapping = tapping.clone();
+        let recording = recording.clone();
         let stop = stop.clone();
         let lost = lost.clone();
         spawn(Box::new(move || {
@@ -279,7 +285,8 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
                 let buf = &mut buf[..n];
                 in_rx.pop_entire_slice(buf).expect("slots were counted");
                 let tap = tapping.load(Relaxed);
-                if pairs_tx.is_some() || tap {
+                let record = pairs_tx.is_some() && recording.get();
+                if record || tap {
                     mic[..n].copy_from_slice(buf);
                 }
                 let silent = buf.iter().all(|&s| s == 0.);
@@ -317,8 +324,8 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
                         let ran_dry = now_gaps != gaps;
                         gaps = now_gaps;
                         match g.after_run(n, took, ran_dry, Instant::now()) {
-                            Some(Switch::Light) => chain.set_light(true),
-                            Some(Switch::Full) => chain.set_light(false),
+                            Some(light::Switch::Light) => chain.set_light(true),
+                            Some(light::Switch::Full) => chain.set_light(false),
                             None => {}
                         }
                         levels.set_light(g.light(), g.retry_at());
@@ -327,7 +334,7 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
                 zeros = if silent { zeros.saturating_add(n) } else { 0 };
                 let (_, left) = out_tx.push_partial_slice(buf);
                 counters.skipped.fetch_add(left.len() as u64, Relaxed);
-                if let Some(tx) = &mut pairs_tx {
+                if let Some(tx) = pairs_tx.as_mut().filter(|_| record) {
                     let room = tx.slots().min(n);
                     if let Ok(chunk) = tx.write_chunk_uninit(room) {
                         chunk.fill_from_iter(mic.iter().zip(buf.iter()).map(|(&m, &o)| [m, o]));
@@ -379,7 +386,14 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
                 let apps = apps.clone();
                 move || !apps.get().is_empty()
             };
-            match recorder::spawn(opts, rate, chain_latency, rx, listening, lost, stop.clone()) {
+            let link = recorder::Link {
+                pairs: rx,
+                recording: recording.clone(),
+                listening,
+                lost,
+                stop: stop.clone(),
+            };
+            match recorder::spawn(opts, rate, chain_latency, link) {
                 Ok(r) => Some(r),
                 Err(e) => {
                     stop.store(true, Relaxed);
@@ -401,6 +415,7 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
             rx: tap_rx,
             on: tapping,
         })),
+        recording,
         stop,
         worker: Some((thread, join)),
         recorder,
@@ -422,6 +437,25 @@ impl Apps {
         if let Ok(mut a) = self.0.lock() {
             *a = apps;
         }
+    }
+}
+
+/// An on/off setting any thread can flip, the worker and the recorder
+/// follow: recording calls.
+#[derive(Clone, Default)]
+pub struct Switch(Arc<AtomicBool>);
+
+impl Switch {
+    pub fn new(on: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(on)))
+    }
+
+    pub fn get(&self) -> bool {
+        self.0.load(Relaxed)
+    }
+
+    pub fn set(&self, on: bool) {
+        self.0.store(on, Relaxed);
     }
 }
 
@@ -459,6 +493,7 @@ pub struct Probe {
     counters: Arc<Counters>,
     levels: Arc<Levels>,
     apps: Apps,
+    recording: Switch,
 }
 
 impl Probe {
@@ -469,6 +504,11 @@ impl Probe {
     /// The apps reading fabrial's mic.
     pub fn apps(&self) -> Vec<String> {
         self.apps.get()
+    }
+
+    /// Calls are recorded.
+    pub fn recording(&self) -> bool {
+        self.recording.get()
     }
 
     /// Samples captured from the mic so far: unchanged, it sends nothing.
@@ -509,12 +549,19 @@ impl Live {
             counters: self.counters.clone(),
             levels: self.levels.clone(),
             apps: self.apps.clone(),
+            recording: self.recording.clone(),
         }
     }
 
     /// Where the audio system says which apps read fabrial's mic.
     pub fn apps(&self) -> Apps {
         self.apps.clone()
+    }
+
+    /// Whether calls are recorded: on and off while it runs. Without
+    /// `Options::record`, nothing is recorded either way.
+    pub fn recording(&self) -> Switch {
+        self.recording.clone()
     }
 
     /// The pairs for the spectrum; there is one, for whoever takes it
@@ -868,7 +915,7 @@ mod tests {
     /// Runs a recording fabrial on silence, a second of sound, silence, its
     /// output read throughout, with or without an app linked to it. The
     /// call folders it made, in `dir`.
-    fn record(dir: &std::path::Path, app: bool) -> Vec<std::path::PathBuf> {
+    fn record(dir: &std::path::Path, app: bool, on: bool) -> Vec<std::path::PathBuf> {
         let _ = std::fs::remove_dir_all(dir);
         let record = RecordOptions {
             dir: dir.to_path_buf(),
@@ -886,6 +933,7 @@ mod tests {
             Worker::default(),
             Options {
                 record: Some(record),
+                recording: on,
                 ..margin(0)
             },
         )
@@ -914,7 +962,7 @@ mod tests {
     #[test]
     fn records_what_an_app_hears() {
         let dir = std::env::temp_dir().join(format!("fabrial-live-rec-{}", std::process::id()));
-        let calls = record(&dir, true);
+        let calls = record(&dir, true, true);
         assert_eq!(calls.len(), 1, "{calls:?}");
         let lines: Vec<String> = std::fs::read_to_string(calls[0].join("passages.txt"))
             .unwrap()
@@ -943,7 +991,16 @@ mod tests {
     #[test]
     fn nothing_is_recorded_without_an_app() {
         let dir = std::env::temp_dir().join(format!("fabrial-live-norec-{}", std::process::id()));
-        let calls = record(&dir, false);
+        let calls = record(&dir, false, true);
+        assert!(calls.is_empty(), "{calls:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Recording switched off: an app listening, and still nothing kept.
+    #[test]
+    fn nothing_is_recorded_when_switched_off() {
+        let dir = std::env::temp_dir().join(format!("fabrial-live-off-{}", std::process::id()));
+        let calls = record(&dir, true, false);
         assert!(calls.is_empty(), "{calls:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }

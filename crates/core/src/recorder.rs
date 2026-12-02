@@ -4,8 +4,9 @@
 //! - **During calls:** while an app is linked to fabrial's mic (as the
 //!   audio system reports it, `live::Apps`; level meters don't count).
 //!   Being read isn't enough: PipeWire runs fabrial's mic with the mic it
-//!   reads, listened to or not. Each call goes to
-//!   a folder named after its first passage (local time):
+//!   reads, listened to or not. And only while recording is switched on
+//!   (`live::Live::recording`): switched off, the call ends at once. Each
+//!   call goes to a folder named after its first passage (local time):
 //!   - `raw.flac`: the mic as fabrial got it;
 //!   - `processed.flac`: what fabrial sent, sample-aligned with `raw.flac`
 //!     (the chain's delay removed), so `fabrial render <folder>` and the
@@ -40,6 +41,7 @@ use chrono::Local;
 use rtrb::Consumer;
 
 use crate::flac::FlacWriter;
+use crate::live::Switch;
 
 /// Output above this (dBFS over 10 ms) is kept: someone hears it.
 const KEEP_DB: f32 = -70.;
@@ -67,44 +69,80 @@ pub struct RecordOptions {
     pub chain_text: String,
 }
 
-/// Starts the recorder's thread. `pairs` brings (mic, output) samples in
-/// the order the chain processed them, the output `latency` samples late;
-/// `listening` says whether an app is linked to fabrial's mic; `lost` counts
-/// pairs the chain's thread couldn't hand over.
+/// What ties the recorder to the chain's thread.
+pub(crate) struct Link<L> {
+    /// (mic, output) samples in the order the chain processed them, the
+    /// output the chain's delay late.
+    pub pairs: Consumer<[f32; 2]>,
+    /// Whether calls are recorded at all.
+    pub recording: Switch,
+    /// Whether an app is linked to fabrial's mic.
+    pub listening: L,
+    /// Pairs the chain's thread couldn't hand over.
+    pub lost: Arc<AtomicU64>,
+    pub stop: Arc<AtomicBool>,
+}
+
+/// Starts the recorder's thread; the chain delays by `latency` samples.
 pub(crate) fn spawn(
     opts: RecordOptions,
     rate: u32,
     latency: usize,
-    mut pairs: Consumer<[f32; 2]>,
-    listening: impl Fn() -> bool + Send + 'static,
-    lost: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
+    link: Link<impl Fn() -> bool + Send + 'static>,
 ) -> Result<JoinHandle<()>> {
-    fs::create_dir_all(&opts.dir)
-        .with_context(|| format!("creating the recordings folder {}", opts.dir.display()))?;
-    eprintln!(
-        "fabrial: recording calls into {} (up to {:.1} GB)",
-        opts.dir.display(),
-        opts.max_bytes as f64 / 1e9
-    );
+    let Link {
+        mut pairs,
+        recording,
+        listening,
+        lost,
+        stop,
+    } = link;
+    let (dir, max_bytes) = (opts.dir.clone(), opts.max_bytes);
     thread::Builder::new()
         .name("fabrial-recorder".into())
         .spawn(move || {
             let mut rec = Recorder::new(opts, rate, latency);
             let mut active_at: Option<Instant> = None;
+            let mut was_on = false;
             loop {
                 let stopping = stop.load(Relaxed);
+                // Switched on or off while it runs: off ends the call at
+                // once, and nothing is kept until it's back on.
+                let on = recording.get();
+                if on != was_on {
+                    match on {
+                        true => match fs::create_dir_all(&dir) {
+                            Ok(()) => eprintln!(
+                                "fabrial: recording calls into {} (up to {:.1} GB)",
+                                dir.display(),
+                                max_bytes as f64 / 1e9
+                            ),
+                            Err(e) => eprintln!(
+                                "fabrial: can't create the recordings folder {}: {e}",
+                                dir.display()
+                            ),
+                        },
+                        false => {
+                            rec.end_call(lost.swap(0, Relaxed));
+                            active_at = None;
+                            eprintln!("fabrial: recording stopped");
+                        }
+                    }
+                    was_on = on;
+                }
                 // The pairs first, then whether an app listens: samples
                 // that arrived just before it was linked count as in the call.
                 let n = pairs.slots();
-                if listening() {
+                if on && listening() {
                     active_at = Some(Instant::now());
                 }
                 let active = active_at.is_some_and(|t| t.elapsed() < ACTIVE_FOR);
                 if let Ok(chunk) = pairs.read_chunk(n) {
-                    let (a, b) = chunk.as_slices();
-                    for &[mic, out] in a.iter().chain(b) {
-                        rec.sample(mic, out, active);
+                    if on {
+                        let (a, b) = chunk.as_slices();
+                        for &[mic, out] in a.iter().chain(b) {
+                            rec.sample(mic, out, active);
+                        }
                     }
                     chunk.commit_all();
                 }

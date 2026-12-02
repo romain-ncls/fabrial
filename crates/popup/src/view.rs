@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use fabrial_core::wire::{Hello, Update};
+use fabrial_core::wire::{Command, Hello, Update};
 use gpui::{
     AnyElement, App, ClickEvent, Context, FocusHandle, FontWeight, Hsla, IntoElement, KeyDownEvent,
     Render, SharedString, Window, canvas, div, prelude::*, px, rgb, rgba,
@@ -69,6 +69,8 @@ pub struct Popup {
     open_stage: Option<usize>,
     /// The spectrum as drawn: it follows what comes in smoothly.
     shown: (Vec<f32>, Vec<f32>),
+    /// Switches just flipped, and when (`Switch`).
+    pending: [Option<(bool, Instant)>; 2],
     start: Instant,
     close_after: Option<Duration>,
     focus: FocusHandle,
@@ -90,6 +92,7 @@ impl Popup {
             details: start.details,
             open_stage: start.details.then_some(1),
             shown: (Vec::new(), Vec::new()),
+            pending: [None; 2],
             start: Instant::now(),
             close_after,
             focus,
@@ -126,11 +129,14 @@ impl Render for Popup {
         window.request_animation_frame();
         let feed = self.feed.lock().map(|f| f.clone()).unwrap_or_default();
         self.smooth(&feed);
+        if let Some(u) = &feed.update {
+            self.settle(u);
+        }
         let body = match (&feed.hello, &feed.update) {
             (Some(h), Some(u)) if feed.connected => match self.tab {
                 Tab::Live => self.live(h, u, cx),
                 Tab::Chain => self.chain(h, u, cx),
-                Tab::Settings => settings(h, u, cx),
+                Tab::Settings => self.settings(h, u, cx),
             },
             _ => not_running(),
         };
@@ -855,124 +861,190 @@ fn listening(u: &Update) -> impl IntoElement {
         )
 }
 
-fn settings(h: &Hello, u: &Update, cx: &mut Context<Popup>) -> AnyElement {
-    let section = |title: &'static str| {
+impl Popup {
+    fn settings(&self, h: &Hello, u: &Update, cx: &mut Context<Self>) -> AnyElement {
+        let section = |title: &'static str| {
+            div()
+                .mb(px(8.))
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(color::MUTED))
+                .child(title)
+        };
+        let card = || {
+            div()
+                .rounded(px(12.))
+                .bg(rgb(color::CARD))
+                .border_1()
+                .border_color(rgba(color::LINE))
+                .overflow_hidden()
+        };
+        let recording = self.shown_switch(Switch::Recording, u.recording);
+        let move_apps = self.shown_switch(Switch::MoveApps, u.move_apps);
+        let flip_recording = cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.flip(Switch::Recording, !recording);
+            cx.notify();
+        });
+        let flip_move_apps = cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.flip(Switch::MoveApps, !move_apps);
+            cx.notify();
+        });
+        let dir = h.record_dir.clone();
         div()
-            .mb(px(8.))
-            .text_size(px(11.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(color::MUTED))
-            .child(title)
-    };
-    let card = || {
-        div()
-            .rounded(px(12.))
-            .bg(rgb(color::CARD))
-            .border_1()
-            .border_color(rgba(color::LINE))
-            .overflow_hidden()
-    };
-    let row = |title: &'static str, what: &'static str, on: bool| {
-        div()
+            .mx(px(16.))
+            .mt(px(14.))
             .flex()
-            .items_center()
-            .gap(px(12.))
-            .p(px(12.))
+            .flex_col()
+            .child(section("RECORDING"))
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
+                card()
+                    .child(switch_row(
+                        "record",
+                        "Record calls",
+                        "Only while someone talks. It records people nearby too.",
+                        recording,
+                        flip_recording,
+                    ))
+                    .child(div().mx(px(12.)).h(px(1.)).bg(rgba(color::LINE)))
                     .child(
                         div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .mt(px(2.))
-                            .text_size(px(12.))
-                            .text_color(rgb(color::MUTED))
-                            .child(what),
+                            .id("folder")
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .px(px(12.))
+                            .py(px(10.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x16233F)))
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                open_folder(&dir, cx);
+                            }))
+                            .child(
+                                div()
+                                    .size(px(32.))
+                                    .rounded(px(9.))
+                                    .bg(rgb(0x1A2A4C))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(rgb(color::SENT))
+                                    .child("▤"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(color::MUTED))
+                                            .child("Recordings are kept in"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_family("JetBrains Mono")
+                                            .text_color(rgb(color::CHIP_TEXT))
+                                            .truncate()
+                                            .child(home_relative(&h.record_dir)),
+                                    ),
+                            )
+                            .child(div().text_color(rgb(color::SENT)).child("↗")),
                     ),
             )
-            .child(switch(on))
-    };
-    let dir = h.record_dir.clone();
+            .child(div().mt(px(14.)).child(section("APPS")))
+            .child(card().child(switch_row(
+                "move",
+                "Move apps onto fabrial",
+                "And back to the headset when it stops.",
+                move_apps,
+                flip_move_apps,
+            )))
+            .child(
+                div()
+                    .mt(px(20.))
+                    .text_size(px(11.5))
+                    .text_color(rgb(color::FAINT))
+                    .child(format!("fabrial {}", h.version)),
+            )
+            .into_any_element()
+    }
+
+    /// A switch as shown: as just flipped, until the service says so too
+    /// (or a moment passes), else as the service says.
+    fn shown_switch(&self, which: Switch, from_service: bool) -> bool {
+        match self.pending[which as usize] {
+            Some((on, at)) if at.elapsed() < PENDING_FOR => on,
+            _ => from_service,
+        }
+    }
+
+    fn flip(&mut self, which: Switch, on: bool) {
+        let command = match which {
+            Switch::Recording => Command::SetRecording { on },
+            Switch::MoveApps => Command::SetMoveApps { on },
+        };
+        self.pending[which as usize] =
+            crate::feed::send(&self.feed, &command).then(|| (on, Instant::now()));
+    }
+
+    /// Forgets a flip once the service shows it.
+    fn settle(&mut self, u: &Update) {
+        for (which, now) in [
+            (Switch::Recording, u.recording),
+            (Switch::MoveApps, u.move_apps),
+        ] {
+            if self.pending[which as usize].is_some_and(|(on, _)| on == now) {
+                self.pending[which as usize] = None;
+            }
+        }
+    }
+}
+
+/// The switches the settings have.
+#[derive(Clone, Copy)]
+enum Switch {
+    Recording = 0,
+    MoveApps = 1,
+}
+
+/// A flip waits this long for the service to show it.
+const PENDING_FOR: Duration = Duration::from_secs(2);
+
+fn switch_row(
+    id: &'static str,
+    title: &'static str,
+    what: &'static str,
+    on: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     div()
-        .mx(px(16.))
-        .mt(px(14.))
+        .id(id)
         .flex()
-        .flex_col()
-        .child(section("RECORDING"))
-        .child(
-            card()
-                .child(row(
-                    "Record calls",
-                    "Only while someone talks. It records people nearby too.",
-                    u.recording,
-                ))
-                .child(div().mx(px(12.)).h(px(1.)).bg(rgba(color::LINE)))
-                .child(
-                    div()
-                        .id("folder")
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .px(px(12.))
-                        .py(px(10.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(0x16233F)))
-                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                            open_folder(&dir, cx);
-                        }))
-                        .child(
-                            div()
-                                .size(px(32.))
-                                .rounded(px(9.))
-                                .bg(rgb(0x1A2A4C))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(rgb(color::SENT))
-                                .child("▤"),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(rgb(color::MUTED))
-                                        .child("Recordings are kept in"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .font_family("JetBrains Mono")
-                                        .text_color(rgb(color::CHIP_TEXT))
-                                        .truncate()
-                                        .child(home_relative(&h.record_dir)),
-                                ),
-                        )
-                        .child(div().text_color(rgb(color::SENT)).child("↗")),
-                ),
-        )
-        .child(div().mt(px(14.)).child(section("APPS")))
-        .child(card().child(row(
-            "Move apps onto fabrial",
-            "And back to the headset when it stops.",
-            h.move_apps,
-        )))
+        .items_center()
+        .gap(px(12.))
+        .p(px(12.))
+        .cursor_pointer()
+        .on_click(on_click)
         .child(
             div()
-                .mt(px(20.))
-                .text_size(px(11.5))
-                .text_color(rgb(color::FAINT))
-                .child(format!("fabrial {}", h.version)),
+                .flex_1()
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .mt(px(2.))
+                        .text_size(px(12.))
+                        .text_color(rgb(color::MUTED))
+                        .child(what),
+                ),
         )
-        .into_any_element()
+        .child(switch(on))
 }
 
 fn switch(on: bool) -> impl IntoElement {
