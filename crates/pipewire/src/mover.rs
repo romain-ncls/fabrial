@@ -200,11 +200,17 @@ fn watch_stream(
                 };
                 let set = |key| props.get(key).is_some_and(|v| v == "true" || v == "1");
                 let movable = !set("node.dont-move") && !set("stream.monitor");
+                // The full properties name the process: its app's name.
+                let app = crate::apps::name(
+                    props.get("application.name"),
+                    props.get("application.process.binary"),
+                );
                 if let Some(state) = Weak::upgrade(&state) {
                     let mut st = state.borrow_mut();
                     if let Some(s) = st.streams.get_mut(&id) {
                         s.movable = Some(movable);
                         s.monitor = set("stream.monitor");
+                        s.app = app;
                     }
                     st.consider_all();
                 }

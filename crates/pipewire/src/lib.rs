@@ -44,6 +44,7 @@ use spa::param::audio::{AudioFormat, AudioInfoRaw};
 use spa::pod::serialize::PodSerializer;
 use spa::pod::{Object, Pod, Value};
 
+mod apps;
 mod mover;
 mod realtime;
 
