@@ -74,6 +74,8 @@ pub struct Popup {
     shown: (Vec<f32>, Vec<f32>),
     /// Switches just flipped, and when (`Switch`).
     pending: [Option<(bool, Instant)>; 2],
+    /// The tabs are at the bottom: the popup is by a panel below it.
+    tabs_bottom: bool,
     start: Instant,
     close_after: Option<Duration>,
     focus: FocusHandle,
@@ -86,6 +88,7 @@ impl Popup {
         feed: Shared,
         close_after: Option<Duration>,
         start: crate::Start,
+        tabs_bottom: bool,
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -107,6 +110,7 @@ impl Popup {
             open_stage: start.details.then_some(1),
             shown: (Vec::new(), Vec::new()),
             pending: [None; 2],
+            tabs_bottom,
             start: Instant::now(),
             close_after,
             focus,
@@ -153,7 +157,17 @@ impl Render for Popup {
             },
             _ => not_running(),
         };
-        div()
+        let tabs = self.tabs(self.tabs_bottom, cx);
+        // What is between the header and the tabs scrolls when it does not
+        // fit.
+        let body = div()
+            .id("body")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .pb(px(16.))
+            .child(body);
+        let popup = div()
             .id("popup")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|_, e: &KeyDownEvent, _, cx| {
@@ -172,18 +186,11 @@ impl Render for Popup {
             .font_family("Inter")
             .text_color(rgb(color::TEXT))
             .text_size(px(13.))
-            .child(header(&feed))
-            .child(self.tabs(cx))
-            // What is under the tabs scrolls when it does not fit.
-            .child(
-                div()
-                    .id("body")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .pb(px(16.))
-                    .child(body),
-            )
+            .child(header(&feed));
+        match self.tabs_bottom {
+            true => popup.child(body).child(tabs),
+            false => popup.child(tabs).child(body),
+        }
     }
 }
 
@@ -285,49 +292,64 @@ fn header(feed: &Feed) -> impl IntoElement {
 }
 
 impl Popup {
-    fn tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The tabs, as a phone app has them: each icon over its name, the one
+    /// open in blue. On the popup's edge nearest the tray icon (`bottom`),
+    /// where the pointer already is.
+    fn tabs(&self, bottom: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tab = |which: Tab, label: &'static str, icon: Icon, cx: &mut Context<Self>| {
             let on = self.tab == which;
+            let c = if on { color::SENT } else { color::MUTED };
             div()
                 .id(label)
                 .flex_1()
-                .h(px(34.))
+                .h_full()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(6.))
-                .rounded(px(8.))
+                .gap(px(3.))
                 .cursor_pointer()
-                .text_color(rgb(if on { color::TEXT } else { color::MUTED }))
-                .when(on, |d| {
-                    d.bg(rgb(color::TAB_ON)).font_weight(FontWeight::SEMIBOLD)
-                })
+                .text_color(rgb(c))
                 .when(!on, |d| d.hover(|s| s.text_color(rgb(color::TEXT))))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.tab = which;
                     cx.notify();
                 }))
                 .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, (), window, _| {
-                            let c = if on { color::TEXT } else { color::MUTED };
-                            window.paint_path(paint::icon(bounds, icon), rgb(c));
-                        },
-                    )
-                    .size(px(15.)),
+                    div()
+                        .w(px(52.))
+                        .h(px(26.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(on, |d| d.bg(rgba(color::CHIP)))
+                        .child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, (), window, _| {
+                                    window.paint_path(paint::icon(bounds, icon), rgb(c));
+                                },
+                            )
+                            .size(px(18.)),
+                        ),
                 )
-                .child(label)
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .child(label),
+                )
         };
         div()
-            .mx(px(16.))
-            .p(px(4.))
             .flex()
-            .gap(px(4.))
-            .rounded(px(11.))
+            .flex_shrink_0()
+            .h(px(60.))
+            .px(px(8.))
             .bg(rgb(color::TABS))
-            .border_1()
             .border_color(rgba(color::LINE))
+            .when(bottom, |d| d.border_t_1())
+            .when(!bottom, |d| d.border_b_1())
             .child(tab(Tab::Live, "Live", Icon::Live, cx))
             .child(tab(Tab::Chain, "Chain", Icon::Chain, cx))
             .child(tab(Tab::Settings, "Settings", Icon::Settings, cx))

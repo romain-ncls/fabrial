@@ -40,7 +40,7 @@ use gpui::{
 
 /// The popup's size, in logical pixels.
 const WIDTH: f32 = 380.;
-const HEIGHT: f32 = 640.;
+const HEIGHT: f32 = 560.;
 /// Its distance from the screen's edges (and from panels, which the
 /// compositor keeps it clear of).
 const MARGIN: f32 = 8.;
@@ -91,15 +91,20 @@ pub fn run(opts: Options) -> Result<()> {
             eprintln!("fabrial: the popup's font: {e:#}");
         }
         let (close_after, start) = (opts.close_after, opts.start);
-        let build = move |window: &mut Window, cx: &mut App| {
+        // The tabs go on the edge by the panel (`view::Popup::tabs`).
+        let build = move |tabs_bottom: bool| {
             let feed = feed.clone();
-            cx.new(|cx| view::Popup::new(window, cx, feed, close_after, start))
+            move |window: &mut Window, cx: &mut App| {
+                cx.new(|cx| view::Popup::new(window, cx, feed, close_after, start, tabs_bottom))
+            }
         };
-        let fallback = build.clone();
+        let fallback = build(true);
         let open: Opener = Rc::new(RefCell::new(Some(Box::new(move |at, cx: &mut App| {
-            let opened = cx.open_window(layer_shell(placement(at, cx)), build.clone());
+            let place = placement(at, cx);
+            let bottom = place.anchor.contains(Anchor::BOTTOM);
+            let opened = cx.open_window(layer_shell(place), build(bottom));
             if let Err(e) = opened {
-                ordinary_or_quit(e, build, cx);
+                ordinary_or_quit(e, build(true), cx);
             }
         }))));
         // The catchers first, on the layer under the popup's.
