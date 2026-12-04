@@ -55,7 +55,7 @@ systemd-run --user --collect --unit=fabrial-check-play -q -p MemoryMax=1G \
   pw-play -P '{ media.class = "Audio/Source", node.name = "fabrial_check_mic", node.description = "fabrial check mic", node.dont-move = true, priority.session = 0 }' "$out/mic.wav"
 sleep 1
 systemd-run --user --collect --unit=fabrial-check-run -q -p MemoryMax=2G --working-directory="$here" \
-  "$fabrial" run --chain "$chain" --name fabrial_check --mic fabrial_check_mic --stats 10 \
+  "$fabrial" run --chain "$chain" --name fabrial_check --mic fabrial_check_mic --stats 10 --no-tray \
   ${RECORD:+--record --record-dir "$RECORD"} \
   ${SLOWER:+--test-slower "$SLOWER"} ${NO_LIGHT:+--test-no-light}
 sleep 1

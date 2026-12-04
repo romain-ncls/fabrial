@@ -37,16 +37,17 @@
 //! None of this is tied to an audio system: PipeWire's streams call it on
 //! Linux, and other systems' callbacks can later.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::light::{Governor, Switch};
+use crate::levels::{Levels, Reading};
+use crate::light::{self, Governor};
 use crate::recorder::{self, RecordOptions};
 use crate::{Chain, ChainFile};
 
@@ -120,6 +121,10 @@ pub struct Live {
     /// The chain's own delay, in samples.
     pub chain_latency: usize,
     counters: Arc<Counters>,
+    levels: Arc<Levels>,
+    apps: Apps,
+    tap: Mutex<Option<Tap>>,
+    recording: Switch,
     stop: Arc<AtomicBool>,
     worker: Option<(Thread, Join)>,
     recorder: Option<JoinHandle<()>>,
@@ -183,8 +188,10 @@ pub struct Output {
 pub struct Options {
     /// The least delay the output keeps, in samples.
     pub margin: usize,
-    /// Record calls too (`recorder`).
+    /// Where and how calls are recorded (`recorder`); None, never.
     pub record: Option<RecordOptions>,
+    /// Whether calls are recorded at the start (`Live::recording`).
+    pub recording: bool,
     /// Never go light (`light`), however slow the chain gets. For tests.
     pub no_light: bool,
     /// Makes the chain this many times slower (1 or less: as it is), as on
@@ -197,10 +204,13 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
     let Options {
         margin,
         record,
+        recording,
         no_light,
         slower,
     } = opts;
+    let recording = Switch::new(recording);
     let rate = file.rate;
+    let levels = Arc::new(Levels::new(file.stages.len()));
     let capacity = rate as usize * RING_SECONDS;
     let (in_tx, mut in_rx) = RingBuffer::<f32>::new(capacity);
     let (mut out_tx, out_rx) = RingBuffer::<f32>::new(capacity);
@@ -216,6 +226,10 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
         }
         None => (None, None),
     };
+    // While a popup watches (`Tap`), the worker hands it (mic, output)
+    // pairs too, for the spectrum; what doesn't fit is dropped.
+    let (mut tap_tx, tap_rx) = RingBuffer::<[f32; 2]>::new(rate as usize / 2);
+    let tapping = Arc::new(AtomicBool::new(false));
 
     // The chain is built on the worker: DeepFilterNet's model can't move
     // between threads.
@@ -223,6 +237,9 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
     let Worker { spawn, ready } = worker;
     let join = {
         let counters = counters.clone();
+        let levels = levels.clone();
+        let tapping = tapping.clone();
+        let recording = recording.clone();
         let stop = stop.clone();
         let lost = lost.clone();
         spawn(Box::new(move || {
@@ -244,9 +261,11 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
             let mut gaps = 0;
             let piece = (rate as usize * PIECE_MS / 1000).max(1);
             let mut buf = vec![0f32; piece];
-            // The mic's samples, kept for the recorder before the chain
-            // overwrites them.
-            let mut mic = vec![0f32; if pairs_tx.is_some() { piece } else { 0 }];
+            // The mic's samples, kept for the recorder and the tap before
+            // the chain overwrites them.
+            let mut mic = vec![0f32; piece];
+            // Each stage's output energy, for the meters (`levels`).
+            let mut energy = vec![0f32; chain.len()];
             let idle_after = rate as usize * IDLE_AFTER_SECONDS;
             // Digital silence in a row, in samples.
             let mut zeros = 0usize;
@@ -265,16 +284,21 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
                 }
                 let buf = &mut buf[..n];
                 in_rx.pop_entire_slice(buf).expect("slots were counted");
-                if pairs_tx.is_some() {
+                let tap = tapping.load(Relaxed);
+                let record = pairs_tx.is_some() && recording.get();
+                if record || tap {
                     mic[..n].copy_from_slice(buf);
                 }
                 let silent = buf.iter().all(|&s| s == 0.);
                 if silent && zeros >= idle_after {
                     // `buf` already holds the silence the chain would send.
                     counters.idle.fetch_add(n as u64, Relaxed);
+                    levels.silence(n, rate);
                 } else {
                     let t = Instant::now();
-                    chain.process(buf);
+                    let mic_energy = buf.iter().map(|x| x * x).sum::<f32>();
+                    energy.fill(0.);
+                    chain.process_metered(buf, &mut energy);
                     if slower > 1. {
                         // Busy, as a slower core would be, and pausing as
                         // the loop does.
@@ -291,6 +315,7 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
                     let ns = took.as_nanos() as u64;
                     counters.busy_ns.fetch_add(ns, Relaxed);
                     counters.worst_ns.fetch_max(ns, Relaxed);
+                    levels.update(n, rate, mic_energy, &energy);
                     if let Some(g) = &mut governor {
                         if g.light() {
                             counters.light.fetch_add(n as u64, Relaxed);
@@ -299,24 +324,25 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
                         let ran_dry = now_gaps != gaps;
                         gaps = now_gaps;
                         match g.after_run(n, took, ran_dry, Instant::now()) {
-                            Some(Switch::Light) => chain.set_light(true),
-                            Some(Switch::Full) => chain.set_light(false),
+                            Some(light::Switch::Light) => chain.set_light(true),
+                            Some(light::Switch::Full) => chain.set_light(false),
                             None => {}
                         }
+                        levels.set_light(g.light(), g.retry_at());
                     }
                 }
                 zeros = if silent { zeros.saturating_add(n) } else { 0 };
                 let (_, left) = out_tx.push_partial_slice(buf);
                 counters.skipped.fetch_add(left.len() as u64, Relaxed);
-                // Counted once the output can read them.
-                counters.processed.fetch_add(n as u64, Relaxed);
-                if let Some(tx) = &mut pairs_tx {
-                    let room = tx.slots().min(n);
-                    if let Ok(chunk) = tx.write_chunk_uninit(room) {
-                        chunk.fill_from_iter(mic.iter().zip(buf.iter()).map(|(&m, &o)| [m, o]));
-                    }
-                    lost.fetch_add((n - room) as u64, Relaxed);
+                if let Some(tx) = pairs_tx.as_mut().filter(|_| record) {
+                    lost.fetch_add(hand_over(tx, &mic[..n], buf) as u64, Relaxed);
                 }
+                if tap {
+                    hand_over(&mut tap_tx, &mic[..n], buf);
+                }
+                // Last: once counted, the output, the recorder and the tap
+                // have them.
+                counters.processed.fetch_add(n as u64, Relaxed);
             }
         }))?
     };
@@ -346,13 +372,17 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
         least: usize::MAX,
         read: 0,
     };
+    let apps = Apps::default();
     let recorder = match (record, pairs_rx) {
         (Some(opts), Some(rx)) => {
-            let played = {
-                let counters = counters.clone();
-                move || counters.played.load(Relaxed)
+            let link = recorder::Link {
+                pairs: rx,
+                recording: recording.clone(),
+                apps: apps.clone(),
+                lost,
+                stop: stop.clone(),
             };
-            match recorder::spawn(opts, rate, chain_latency, rx, played, lost, stop.clone()) {
+            match recorder::spawn(opts, rate, chain_latency, link) {
                 Ok(r) => Some(r),
                 Err(e) => {
                     stop.store(true, Relaxed);
@@ -368,6 +398,13 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
         rate,
         chain_latency,
         counters,
+        levels,
+        apps,
+        tap: Mutex::new(Some(Tap {
+            rx: tap_rx,
+            on: tapping,
+        })),
+        recording,
         stop,
         worker: Some((thread, join)),
         recorder,
@@ -375,7 +412,155 @@ pub fn start(file: ChainFile, worker: Worker, opts: Options) -> Result<(Live, In
     Ok((live, input, output))
 }
 
+/// Hands (mic, output) pairs to a ring, as many as fit; returns how many
+/// didn't.
+fn hand_over(tx: &mut Producer<[f32; 2]>, mic: &[f32], out: &[f32]) -> usize {
+    let room = tx.slots().min(out.len());
+    if let Ok(chunk) = tx.write_chunk_uninit(room) {
+        chunk.fill_from_iter(mic.iter().zip(out).map(|(&m, &o)| [m, o]));
+    }
+    out.len() - room
+}
+
+/// The apps reading fabrial's mic, by name, as the audio system reports
+/// them. Shared between threads; the audio system's side sets it.
+#[derive(Clone, Default)]
+pub struct Apps(Arc<Mutex<Vec<String>>>);
+
+impl Apps {
+    pub fn get(&self) -> Vec<String> {
+        self.0.lock().map(|a| a.clone()).unwrap_or_default()
+    }
+
+    /// No app reads fabrial's mic.
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().map_or(true, |a| a.is_empty())
+    }
+
+    pub fn set(&self, apps: Vec<String>) {
+        if let Ok(mut a) = self.0.lock() {
+            *a = apps;
+        }
+    }
+}
+
+/// An on/off setting any thread can flip: recording calls, moving apps.
+#[derive(Clone, Default)]
+pub struct Switch(Arc<AtomicBool>);
+
+impl Switch {
+    pub fn new(on: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(on)))
+    }
+
+    pub fn get(&self) -> bool {
+        self.0.load(Relaxed)
+    }
+
+    pub fn set(&self, on: bool) {
+        self.0.store(on, Relaxed);
+    }
+}
+
+/// The mic's samples and the output's, in pairs, for the spectrum. The
+/// worker only hands them over while `watch(true)`: while a popup looks.
+pub struct Tap {
+    rx: Consumer<[f32; 2]>,
+    on: Arc<AtomicBool>,
+}
+
+impl Tap {
+    pub fn watch(&self, on: bool) {
+        self.on.store(on, Relaxed);
+    }
+
+    /// Hands the pairs that came since the last call to `f`, in order.
+    pub fn drain(&mut self, mut f: impl FnMut(f32, f32)) {
+        let n = self.rx.slots();
+        if let Ok(chunk) = self.rx.read_chunk(n) {
+            let (a, b) = chunk.as_slices();
+            for &[mic, out] in a.iter().chain(b) {
+                f(mic, out);
+            }
+            chunk.commit_all();
+        }
+    }
+}
+
+/// The worker's levels and counters, and the apps listening, for other
+/// threads: the tray icon, the popup. Reading never disturbs the worker.
+#[derive(Clone)]
+pub struct Probe {
+    pub rate: u32,
+    chain_latency: usize,
+    counters: Arc<Counters>,
+    levels: Arc<Levels>,
+    apps: Apps,
+}
+
+impl Probe {
+    pub fn levels(&self) -> Reading {
+        self.levels.read()
+    }
+
+    /// The apps reading fabrial's mic.
+    pub fn apps(&self) -> Vec<String> {
+        self.apps.get()
+    }
+
+    /// Samples captured from the mic so far: unchanged, it sends nothing.
+    pub fn captured(&self) -> u64 {
+        self.counters.captured.load(Relaxed)
+    }
+
+    /// The time spent in the chain so far.
+    pub fn busy(&self) -> Duration {
+        Duration::from_nanos(self.counters.busy_ns.load(Relaxed))
+    }
+
+    /// How late fabrial's mic is on the one it reads: the chain's delay,
+    /// and what waits for the output on top of the block being read.
+    pub fn delay(&self) -> Duration {
+        let waiting = self.counters.waiting.load(Relaxed);
+        let block = self.counters.block.load(Relaxed);
+        let samples = self.chain_latency as u64 + waiting.saturating_sub(block);
+        Duration::from_secs_f64(samples as f64 / f64::from(self.rate))
+    }
+
+    /// Times the output ran dry so far.
+    pub fn gaps(&self) -> u64 {
+        self.counters.gaps.load(Relaxed)
+    }
+}
+
 impl Live {
+    pub fn probe(&self) -> Probe {
+        Probe {
+            rate: self.rate,
+            chain_latency: self.chain_latency,
+            counters: self.counters.clone(),
+            levels: self.levels.clone(),
+            apps: self.apps.clone(),
+        }
+    }
+
+    /// Where the audio system says which apps read fabrial's mic.
+    pub fn apps(&self) -> Apps {
+        self.apps.clone()
+    }
+
+    /// Whether calls are recorded: on and off while it runs. Without
+    /// `Options::record`, nothing is recorded either way.
+    pub fn recording(&self) -> Switch {
+        self.recording.clone()
+    }
+
+    /// The pairs for the spectrum; there is one, for whoever takes it
+    /// first.
+    pub fn take_tap(&self) -> Option<Tap> {
+        self.tap.lock().ok()?.take()
+    }
+
     pub fn stats(&self) -> Stats {
         let c = &self.counters;
         Stats {
@@ -546,6 +731,68 @@ mod tests {
         assert!(shift >= 480 && shift < 480 + block, "shift {shift}");
     }
 
+    /// The meters see the mic and each stage's output.
+    #[test]
+    fn the_probe_reads_the_levels() {
+        let (live, mut input, mut output) =
+            start(eq_chain(), Worker::default(), margin(0)).unwrap();
+        let probe = live.probe();
+        assert_eq!(probe.levels().pieces, 0);
+        // A sine at 0.3: -13.5 dBFS.
+        let x: Vec<f32> = (0..9600).map(|i| 0.3 * (i as f32 * 0.031).sin()).collect();
+        for b in x.chunks(480) {
+            input.push(b.iter().copied());
+            while live.stats().processed < live.stats().captured {
+                thread::yield_now();
+            }
+            output.pull(b.len(), |_| {});
+        }
+        let r = probe.levels();
+        assert!(r.pieces > 0);
+        assert!((r.mic + 13.5).abs() < 0.5, "{r:?}");
+        // The EQ's bell is at 1 kHz, the sine at 237 Hz: about as loud after.
+        assert_eq!(r.stages.len(), 2);
+        assert!(r.stages.iter().all(|&db| (db + 13.5).abs() < 3.), "{r:?}");
+        assert!(!r.light && r.retry_in.is_none());
+        assert_eq!(probe.captured(), 9600);
+    }
+
+    /// The tap gets pairs only while watched: the mic's and the output's.
+    #[test]
+    fn the_tap_hands_pairs_while_watched() {
+        let (live, mut input, mut output) =
+            start(eq_chain(), Worker::default(), margin(0)).unwrap();
+        let mut tap = live.take_tap().unwrap();
+        assert!(live.take_tap().is_none(), "one tap only");
+        let mut run = |blocks: usize| {
+            for _ in 0..blocks {
+                input.push((0..480).map(|i| 0.1 * (i as f32 * 0.05).sin()));
+                while live.stats().processed < live.stats().captured {
+                    thread::yield_now();
+                }
+                output.pull(480, |_| {});
+            }
+        };
+        let count = |tap: &mut Tap| {
+            let (mut n, mut mic) = (0, 0f32);
+            tap.drain(|m, _| {
+                n += 1;
+                mic = mic.max(m.abs());
+            });
+            (n, mic)
+        };
+        run(10);
+        assert_eq!(count(&mut tap).0, 0);
+        tap.watch(true);
+        run(10);
+        let (n, mic) = count(&mut tap);
+        assert_eq!(n, 4800);
+        assert!((mic - 0.1).abs() < 0.01, "{mic}");
+        tap.watch(false);
+        run(10);
+        assert_eq!(count(&mut tap).0, 0);
+    }
+
     /// Sound, two seconds of digital silence, sound: the chain idles for
     /// part of the silence, and the output still matches it.
     #[test]
@@ -656,12 +903,13 @@ mod tests {
         assert_eq!(s.gaps, 0);
     }
 
-    #[test]
-    fn records_what_an_app_hears() {
-        let dir = std::env::temp_dir().join(format!("fabrial-live-rec-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    /// Runs a recording fabrial on silence, a second of sound, silence, its
+    /// output read throughout, with or without an app linked to it. The
+    /// call folders it made, in `dir`.
+    fn record(dir: &std::path::Path, app: bool, on: bool) -> Vec<std::path::PathBuf> {
+        let _ = std::fs::remove_dir_all(dir);
         let record = RecordOptions {
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             max_bytes: u64::MAX,
             chain_text: "the chain".into(),
         };
@@ -676,16 +924,20 @@ mod tests {
             Worker::default(),
             Options {
                 record: Some(record),
+                recording: on,
                 ..margin(0)
             },
         )
         .unwrap();
+        if app {
+            live.apps().set(vec!["an app".into()]);
+        }
         for b in x.chunks(480) {
             input.push(b.iter().copied());
             while live.stats().processed < live.stats().captured {
                 thread::yield_now();
             }
-            // An app reads fabrial's mic: a call.
+            // PipeWire reads fabrial's mic whether an app is linked or not.
             output.pull(b.len(), |_| {});
             // About ten times real time: the recorder empties its ring every
             // 20 ms, and a mic never sends seconds of audio at once.
@@ -693,11 +945,15 @@ mod tests {
         }
         // Closing ends the call and its files.
         drop(live);
+        std::fs::read_dir(dir)
+            .map(|d| d.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default()
+    }
 
-        let calls: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
+    #[test]
+    fn records_what_an_app_hears() {
+        let dir = std::env::temp_dir().join(format!("fabrial-live-rec-{}", std::process::id()));
+        let calls = record(&dir, true, true);
         assert_eq!(calls.len(), 1, "{calls:?}");
         let lines: Vec<String> = std::fs::read_to_string(calls[0].join("passages.txt"))
             .unwrap()
@@ -719,5 +975,24 @@ mod tests {
         assert_eq!(n, len("processed.flac"));
         assert!((n as i64 - 3 * 48_000).abs() <= 480 * 2, "{n}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// No app linked, no call: what you say nearby isn't recorded, even
+    /// though PipeWire reads fabrial's mic.
+    #[test]
+    fn nothing_is_recorded_without_an_app() {
+        let dir = std::env::temp_dir().join(format!("fabrial-live-norec-{}", std::process::id()));
+        let calls = record(&dir, false, true);
+        assert!(calls.is_empty(), "{calls:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Recording switched off: an app listening, and still nothing kept.
+    #[test]
+    fn nothing_is_recorded_when_switched_off() {
+        let dir = std::env::temp_dir().join(format!("fabrial-live-off-{}", std::process::id()));
+        let calls = record(&dir, true, false);
+        assert!(calls.is_empty(), "{calls:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

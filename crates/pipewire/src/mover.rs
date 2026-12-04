@@ -1,4 +1,9 @@
-//! Moving apps onto fabrial's mic, so they can keep picking the headset.
+//! Watching the graph: the apps that read fabrial's mic, and moving
+//! apps onto it, so they can keep picking the headset.
+//!
+//! The apps reading fabrial's mic are those linked from it, level meters
+//! (`stream.monitor`) aside. They're published to `live::Apps`, for the
+//! tray icon and the popup, whether apps are moved or not.
 //!
 //! When WirePlumber links an app's recording stream to the mic fabrial
 //! reads, fabrial sets that stream's `target.object` in the "default"
@@ -21,6 +26,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
+use fabrial_core::live::Apps;
 use pipewire as pw;
 use pw::metadata::Metadata;
 use pw::node::{Node, NodeChangeMask, NodeListener};
@@ -40,6 +46,11 @@ pub struct Mover {
 
 struct State {
     own: OwnIds,
+    /// Move apps onto fabrial's mic; otherwise only watch.
+    move_apps: bool,
+    apps: Apps,
+    /// The apps last published.
+    listening: Vec<String>,
     /// Every node's (name, object.serial).
     nodes: HashMap<u32, (String, String)>,
     /// Links, as (output node, input node).
@@ -56,15 +67,25 @@ struct AppStream {
     app: String,
     /// Known once the stream's full properties arrive.
     movable: Option<bool>,
+    /// A level meter, not an app that records.
+    monitor: bool,
     _node: Node,
     _listener: Option<NodeListener>,
 }
 
 impl Mover {
-    pub fn new(core: &pw::core::CoreRc, own: OwnIds) -> Result<Self, pw::Error> {
+    pub fn new(
+        core: &pw::core::CoreRc,
+        own: OwnIds,
+        move_apps: bool,
+        apps: Apps,
+    ) -> Result<Self, pw::Error> {
         let registry = core.get_registry_rc()?;
         let state = Rc::new(RefCell::new(State {
             own,
+            move_apps,
+            apps,
+            listening: Vec::new(),
             nodes: HashMap::new(),
             links: HashMap::new(),
             metadata: None,
@@ -107,13 +128,18 @@ impl Mover {
     /// Removes the targets fabrial set. They reach PipeWire on the next
     /// round trip.
     pub fn restore(&self) {
+        self.state.borrow_mut().restore();
+    }
+
+    /// Switches moving apps on or off while fabrial runs. Off puts back
+    /// the apps it moved, as on exit; on moves those reading the mic now.
+    pub fn set_move_apps(&self, on: bool) {
         let mut st = self.state.borrow_mut();
-        if let Some(md) = &st.metadata {
-            for &id in &st.moved {
-                md.set_property(id, "target.object", None, None);
-            }
+        st.move_apps = on;
+        match on {
+            true => st.consider_all(),
+            false => st.restore(),
         }
-        st.moved.clear();
     }
 }
 
@@ -173,11 +199,24 @@ fn watch_stream(
                     return;
                 };
                 let set = |key| props.get(key).is_some_and(|v| v == "true" || v == "1");
-                let movable = !set("node.dont-move") && !set("stream.monitor");
+                let monitor = set("stream.monitor");
+                let movable = !set("node.dont-move") && !monitor;
+                // The full properties name the process: its app's name. Level
+                // meters are never shown, so not looked up.
+                let app = (!monitor).then(|| {
+                    crate::apps::name(
+                        props.get("application.name"),
+                        props.get("application.process.binary"),
+                    )
+                });
                 if let Some(state) = Weak::upgrade(&state) {
                     let mut st = state.borrow_mut();
                     if let Some(s) = st.streams.get_mut(&id) {
                         s.movable = Some(movable);
+                        s.monitor = monitor;
+                        if let Some(app) = app {
+                            s.app = app;
+                        }
                     }
                     st.consider_all();
                 }
@@ -194,6 +233,7 @@ fn watch_stream(
         AppStream {
             app,
             movable: None,
+            monitor: false,
             _node: node,
             _listener: Some(listener),
         },
@@ -201,11 +241,22 @@ fn watch_stream(
 }
 
 impl State {
+    fn restore(&mut self) {
+        if let Some(md) = &self.metadata {
+            for &id in &self.moved {
+                md.set_property(id, "target.object", None, None);
+            }
+        }
+        self.moved.clear();
+    }
+
     fn removed(&mut self, id: u32) {
         self.nodes.remove(&id);
         self.links.remove(&id);
         self.streams.remove(&id);
         self.moved.remove(&id);
+        // An app that stops listening: the recorder ends its call.
+        self.consider_all();
     }
 
     /// The mic fabrial reads: whatever its input is linked from.
@@ -217,13 +268,39 @@ impl State {
             .map(|&(o, _)| o)
     }
 
+    /// Publishes the apps reading fabrial's mic, when they change. A stream
+    /// counts once its full properties say it's no level meter.
+    fn publish_listening(&mut self) {
+        let source = self.own.get().1;
+        let mut apps: Vec<String> = self
+            .streams
+            .iter()
+            .filter(|(id, s)| {
+                s.movable.is_some()
+                    && !s.monitor
+                    && self.links.values().any(|&l| l == (source, **id))
+            })
+            .map(|(_, s)| s.app.clone())
+            .collect();
+        apps.sort();
+        apps.dedup();
+        if apps != self.listening {
+            self.apps.set(apps.clone());
+            self.listening = apps;
+        }
+    }
+
     fn consider_all(&mut self) {
+        self.publish_listening();
         let mic = self.mic();
         if mic != self.reported_mic {
             if let Some(name) = mic.and_then(|m| self.nodes.get(&m)).map(|n| &n.0) {
                 eprintln!("fabrial: reading {name}");
             }
             self.reported_mic = mic;
+        }
+        if !self.move_apps {
+            return;
         }
         let (input, source) = self.own.get();
         let (Some(mic), Some(md)) = (mic, &self.metadata) else {

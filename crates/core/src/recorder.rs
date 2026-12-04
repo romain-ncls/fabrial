@@ -1,8 +1,12 @@
 //! The recorder: during calls, what fabrial gets from the mic and what it
 //! sends, side by side, keeping only the passages worth listening to.
 //!
-//! - **During calls:** while an app reads fabrial's mic. Each call goes to
-//!   a folder named after its first passage (local time):
+//! - **During calls:** while an app is linked to fabrial's mic (as the
+//!   audio system reports it, `live::Apps`; level meters don't count).
+//!   Being read isn't enough: PipeWire runs fabrial's mic with the mic it
+//!   reads, listened to or not. And only while recording is switched on
+//!   (`live::Live::recording`): switched off, the call ends at once. Each
+//!   call goes to a folder named after its first passage (local time):
 //!   - `raw.flac`: the mic as fabrial got it;
 //!   - `processed.flac`: what fabrial sent, sample-aligned with `raw.flac`
 //!     (the chain's delay removed), so `fabrial render <folder>` and the
@@ -37,6 +41,7 @@ use chrono::Local;
 use rtrb::Consumer;
 
 use crate::flac::FlacWriter;
+use crate::live::{Apps, Switch};
 
 /// Output above this (dBFS over 10 ms) is kept: someone hears it.
 const KEEP_DB: f32 = -70.;
@@ -48,8 +53,8 @@ const POST: u64 = 100;
 /// A background-noise sample: its length in windows, and how often.
 const NOISE_WINDOWS: u64 = 1000;
 const NOISE_EVERY: Duration = Duration::from_secs(5 * 60);
-/// A call is on while its output was read this recently, and ends (its
-/// files are closed) once it hasn't been for this long.
+/// A call is on while an app was linked this recently, and ends (its
+/// files are closed) once none has been for this long.
 const ACTIVE_FOR: Duration = Duration::from_secs(2);
 const CALL_GAP: Duration = Duration::from_secs(30);
 
@@ -64,47 +69,83 @@ pub struct RecordOptions {
     pub chain_text: String,
 }
 
-/// Starts the recorder's thread. `pairs` brings (mic, output) samples in
-/// the order the chain processed them, the output `latency` samples late;
-/// `played` counts samples apps read from fabrial's mic; `lost` counts
-/// pairs the chain's thread couldn't hand over.
+/// What ties the recorder to the chain's thread.
+pub(crate) struct Link {
+    /// (mic, output) samples in the order the chain processed them, the
+    /// output the chain's delay late.
+    pub pairs: Consumer<[f32; 2]>,
+    /// Whether calls are recorded at all.
+    pub recording: Switch,
+    /// The apps linked to fabrial's mic.
+    pub apps: Apps,
+    /// Pairs the chain's thread couldn't hand over.
+    pub lost: Arc<AtomicU64>,
+    pub stop: Arc<AtomicBool>,
+}
+
+/// Starts the recorder's thread; the chain delays by `latency` samples.
 pub(crate) fn spawn(
     opts: RecordOptions,
     rate: u32,
     latency: usize,
-    mut pairs: Consumer<[f32; 2]>,
-    played: impl Fn() -> u64 + Send + 'static,
-    lost: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
+    link: Link,
 ) -> Result<JoinHandle<()>> {
-    fs::create_dir_all(&opts.dir)
-        .with_context(|| format!("creating the recordings folder {}", opts.dir.display()))?;
-    eprintln!(
-        "fabrial: recording calls into {} (up to {:.1} GB)",
-        opts.dir.display(),
-        opts.max_bytes as f64 / 1e9
-    );
+    let Link {
+        mut pairs,
+        recording,
+        apps,
+        lost,
+        stop,
+    } = link;
+    let (dir, max_bytes) = (opts.dir.clone(), opts.max_bytes);
     thread::Builder::new()
         .name("fabrial-recorder".into())
         .spawn(move || {
             let mut rec = Recorder::new(opts, rate, latency);
-            let mut last_played = played();
             let mut active_at: Option<Instant> = None;
+            let mut was_on = false;
             loop {
                 let stopping = stop.load(Relaxed);
-                // The pairs first, then whether apps read: samples an app
-                // read right after they arrived count as in the call.
+                // Switched on or off while it runs: off ends the call at
+                // once, and nothing is kept until it's back on.
+                let on = recording.get();
+                if on != was_on {
+                    match on {
+                        true => {
+                            rec.resume();
+                            match fs::create_dir_all(&dir) {
+                                Ok(()) => eprintln!(
+                                    "fabrial: recording calls into {} (up to {:.1} GB)",
+                                    dir.display(),
+                                    max_bytes as f64 / 1e9
+                                ),
+                                Err(e) => eprintln!(
+                                    "fabrial: can't create the recordings folder {}: {e}",
+                                    dir.display()
+                                ),
+                            }
+                        }
+                        false => {
+                            rec.end_call(lost.swap(0, Relaxed));
+                            active_at = None;
+                            eprintln!("fabrial: recording stopped");
+                        }
+                    }
+                    was_on = on;
+                }
+                // The pairs first, then whether an app listens: samples
+                // that arrived just before it was linked count as in the call.
                 let n = pairs.slots();
-                let p = played();
-                if p != last_played {
-                    last_played = p;
+                if on && !apps.is_empty() {
                     active_at = Some(Instant::now());
                 }
                 let active = active_at.is_some_and(|t| t.elapsed() < ACTIVE_FOR);
                 if let Ok(chunk) = pairs.read_chunk(n) {
-                    let (a, b) = chunk.as_slices();
-                    for &[mic, out] in a.iter().chain(b) {
-                        rec.sample(mic, out, active);
+                    if on {
+                        let (a, b) = chunk.as_slices();
+                        for &[mic, out] in a.iter().chain(b) {
+                            rec.sample(mic, out, active);
+                        }
                     }
                     chunk.commit_all();
                 }
@@ -115,7 +156,8 @@ pub(crate) fn spawn(
                 if stopping {
                     break;
                 }
-                thread::sleep(Duration::from_millis(20));
+                // Switched off, nothing comes: it only watches the switch.
+                thread::sleep(Duration::from_millis(if on { 20 } else { 250 }));
             }
         })
         .context("starting the recorder's thread")
@@ -182,6 +224,13 @@ impl Recorder {
             last_noise: None,
             broken: false,
         }
+    }
+
+    /// Switched back on: after a write error it tries again, and the mic
+    /// it held back for the chain's delay is from before, so it goes.
+    fn resume(&mut self) {
+        self.broken = false;
+        self.delay.iter_mut().for_each(|s| *s = 0.);
     }
 
     fn sample(&mut self, mic: f32, out: f32, active: bool) {

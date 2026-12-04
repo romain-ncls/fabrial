@@ -10,7 +10,13 @@ pkgdesc='Mic enhancer for calls: noise removal and voice shaping, as a virtual m
 arch=(x86_64)
 url='https://github.com/romain-ncls/fabrial'
 license=(MIT)
-depends=(gcc-libs glibc libpipewire pipewire)
+# The popup (GPUI) links xkbcommon and xcb, and loads Wayland's client
+# library and Vulkan's loader at run time.
+depends=(gcc-libs glibc libpipewire pipewire libxkbcommon libxkbcommon-x11 libxcb wayland vulkan-icd-loader)
+optdepends=(
+	'vulkan-driver: the popup draws with Vulkan (without one, with OpenGL)'
+	'xdg-utils: the popup opens the recordings folder in the file manager'
+)
 # clang: bindgen reads PipeWire's headers. Cargo also fetches DeepFilterNet
 # from GitHub.
 makedepends=(cargo clang)

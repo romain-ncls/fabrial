@@ -1,0 +1,17 @@
+[package]
+name = "fabrial-popup"
+version = "0.1.0"
+description = "fabrial's popup: the window a click on the tray icon opens"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+fabrial-core = { path = "../core" }
+serde_json.workspace = true
+# GPUI, Zed's UI library, as gpui-pre: a snapshot of Zed's published on
+# crates.io (the `gpui` crate there is a year old). Pinned: snapshots can
+# change anything.
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["wayland", "x11"] }

@@ -74,6 +74,11 @@ impl Governor {
         self.light_since.is_some()
     }
 
+    /// When the heavy stage tries again, while it's light.
+    pub fn retry_at(&self) -> Option<Instant> {
+        self.light_since.map(|t| t + self.wait)
+    }
+
     /// After the chain ran on `samples` in `took`, and whether the output
     /// ran dry since the last run: whether to switch.
     pub fn after_run(

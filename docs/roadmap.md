@@ -32,6 +32,28 @@
   the recording streams onto its virtual mic itself. Unlike EasyEffects, it
   will only move the streams that asked for the headset.
 - **Recordings and model files are never committed.**
+- **One binary, one package, with a tray icon.** Being easy to install is
+  the edge over EasyEffects, so the window ships in the same binary. The
+  service shows the tray icon itself. The popup is a second process of the
+  same binary, opened by a click and gone when it closes:
+  - a crash in the window, or in the GPU driver, can't cut the mic;
+  - the service starts with PipeWire, before any graphical session, and
+    keeps its main thread for PipeWire's loop;
+  - the window's GPU memory is only taken while it's open.
+- **The window is GPUI** (Zed's UI library); the tray icon is
+  [ksni](https://github.com/iovxw/ksni) (StatusNotifierItem, pure Rust,
+  no GTK).
+  - GPUI draws on the GPU, so a live spectrum is cheap.
+  - On Wayland, it opens a layer-shell surface: the popup appears by the
+    tray, over every window, on the desktops that support it (KDE,
+    Hyprland, Sway, COSMIC). GNOME gets a small ordinary window.
+  - The `gpui` crate on crates.io is a year old, from before layer shell.
+    fabrial uses `gpui-pre`, a recent snapshot of Zed's, pinned.
+  - Plain GPUI, without a component library: the popup needs tabs, cards,
+    switches and a chart, all simple, and in its own style.
+    gpui-component would bring an editor's worth of dependencies
+    (tree-sitter, an LSP client, an audio library) for parts restyled
+    anyway.
 
 ## Phases
 
@@ -112,6 +134,34 @@
   is a take for `fabrial render` and the scripts. Every stage's output comes
   from rendering it (`--taps`), and with every call recorded, a rolling
   buffer saved by a shortcut is no longer needed.
+- **Done: a tray icon and a popup** (see the README's Live section).
+  - **The icon** is a tuning fork, drawn by the service itself. While you
+    talk, its outline turns light blue, it brightens with the level
+    fabrial sends, and it rings (waves on each side). A badge of one to
+    three bars shows the room's noise; an amber dot, the noise removal
+    stepped aside; a stroke, no sound from the mic.
+  - **The popup** is `fabrial popup`, the same binary, started by a
+    click. Three tabs, details hidden until asked for: Live (the spectrum
+    of the mic and of what's sent, as two lines; whether you talk; the
+    apps listening), Chain (each stage's level, its settings on a click),
+    Settings (recording and moving apps, switched while fabrial runs).
+  - **What the service gives it,** over a socket: the levels before and
+    after each stage, measured by the chain's thread without locks; the
+    spectrum, worked out on another thread only while a popup is open;
+    the noise removal's state and next try; the apps, CPU, delay, gaps.
+  - **Placing it:** layer shell puts it over every window, by the screen's
+    edge. Hyprland doesn't give a new layer surface the keyboard, and no
+    layer surface hears of clicks elsewhere, so an invisible surface
+    under it catches them, as panels do for their menus. Some panels
+    (Quickshell's) don't say where the click was: the surface under the
+    pointer learns it as it appears, and the popup opens there.
+  - **It found a bug in recording:** a call was "an app reads fabrial's
+    mic", but PipeWire reads it all the time (it shares the mic's node
+    group), so on a test mic a call started 8 s before any app listened.
+    A call is now an app linked to fabrial's mic.
+  - **Still to tune:** talking means fabrial sends more than -45 dBFS,
+    and the noise bars sit at -70, -60 and -50 dBFS on the mic between
+    phrases, from the first take only.
 - **Offline render:** any chain version on any raw take.
 - **Analysis in the app:** what `analyze-take.sh` does today, plus DNSMOS
   (Microsoft's quality predictor, itself an ONNX model).
